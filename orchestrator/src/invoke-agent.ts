@@ -1690,16 +1690,21 @@ async function runLlmAgent(
 
     const checkIntervalMs = cfg.keepaliveCheckIntervalMs ?? 30_000;
     const warnMs = cfg.keepaliveWarnMs ?? 90_000;
-    // bug-123 (2026-05-18): bumped from 300_000 (5min) → 600_000 (10min).
-    // The 300s threshold was calibrated against agent reasoning + lightweight
-    // tool calls and didn't account for the long Bash tool calls builders
-    // routinely make (`pnpm install` on cold worktree, `pnpm build`,
-    // `pnpm test --coverage`, `tsc --noEmit` on large monorepos). 10min still
-    // catches truly hung agents; the 5min false-positive class surfaced on
-    // gotribe-member-profile 2026-05-18 (keepalive-gap-308070ms during cold
-    // pnpm install). Per-agent + per-project overrides via keepaliveAbortMs
-    // option remain available; this is just the default.
-    const abortMs = cfg.keepaliveAbortMs ?? 600_000;
+    // bug-123 (2026-05-18): bumped from 300_000 (5min) → 600_000 (10min). The
+    // 300s threshold was calibrated against agent reasoning + lightweight tool
+    // calls and didn't account for the long Bash tool calls builders routinely
+    // make (`pnpm install` on cold worktree, `pnpm build`, `pnpm test
+    // --coverage`, `tsc --noEmit` on large monorepos).
+    //
+    // bug-135 (2026-05-19): bumped 600_000 → 900_000 (10min → 15min). 10min was
+    // still too tight for the heaviest tester workloads — Strategy-C web
+    // projects routinely run full E2E + coverage + agent_history wrap-up that
+    // can push past 10min without SDK messages between tool calls. Empirical
+    // anchor: gotribe-member-profile feat-member-delete tester 2026-05-19
+    // shipped 5 commits then aborted at keepalive-gap-623150ms (10min 23s).
+    // 15min still catches truly hung agents at modest cost; per-agent +
+    // per-project overrides via keepaliveAbortMs option remain available.
+    const abortMs = cfg.keepaliveAbortMs ?? 900_000;
     let warnedAt = 0;
 
     // bug-059 Phase B (2026-05-06): both wall-clock + keepalive checks live
