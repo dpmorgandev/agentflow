@@ -117,6 +117,15 @@ export type InvokeAgentFn = (args: {
    * Built by `orchestrator/src/bug-fix-context.ts::buildBugContextEnvelope`.
    */
   preLoadedContext?: string;
+  /**
+   * bug-132 (2026-05-19) — 1-indexed attempt counter for THIS specific
+   * dispatch (per-task retry / tester-retry / bug-121 builder-redispatch).
+   * Used to name the dispatch transcript file as
+   * `dispatches/{featureId}/{agent}-attempt-{N}.json`. Caller derives
+   * from `ctx.retryCounters` snapshot at dispatch time; default = 1.
+   * Back-compat: tests that construct args without this field get N=1.
+   */
+  attemptN?: number;
 }) => Promise<InvokeAgentResult>;
 
 export type GitOpInput =

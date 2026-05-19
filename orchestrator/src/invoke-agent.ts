@@ -11,6 +11,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -194,6 +195,100 @@ function writeStallLogBreadcrumb(
   } catch {
     // Breadcrumb best-effort — never crash the orchestrator on a write
     // failure to .claude/state/.
+  }
+}
+
+/**
+ * bug-132 (2026-05-19) — per-dispatch transcript persisted to
+ * `<projectRoot>/.claude/state/<runId>/dispatches/<featureId>/<agent>-attempt-<N>.json`.
+ * Captures the agent's input prompt + retry context + parsed output +
+ * cost + model so post-hoc diagnosis of failed dispatches is one
+ * `Read` away. Sibling layer to `stall-log.json` (abort breadcrumbs);
+ * same atomic-write idiom; same `.gitignore` coverage.
+ *
+ * Empirical motivator: gotribe-auth-signup feat-email-stub 2026-05-18.
+ * The tester's parsed output (genuineProductBugs[] flag + the contested
+ * test diff) was dropped on the floor; root-causing required reading
+ * uncommitted worktree files + integer retry counters. With this
+ * transcript, the same diagnosis is one read of
+ * `dispatches/feat-email-stub/tester-attempt-2.json`.
+ *
+ * See `plans/active/bug-132-orchestrator-dispatch-transcripts.md` for
+ * the full design + investigate-035 for the parent investigation.
+ */
+export interface DispatchTranscript {
+  dispatchedAt: string;
+  completedAt: string | null;
+  agent: AgentSequenceMember | "git-agent";
+  featureId: string;
+  taskIds: string[];
+  attemptN: number;
+  input: {
+    prompt: string;
+    retryContext: { taskId: string; errorMessage: string } | null;
+    preLoadedContext: string | null;
+  };
+  output: {
+    taskStatus?: Record<string, "completed" | "failed">;
+    errors?: Record<string, string>;
+    genuineProductBugs?: GenuineProductBugType[];
+    reviewerOutput?: ReviewerOutputType;
+    lastWritingAgent?: AgentSequenceMember;
+    skippedReason?: string;
+    abortReason?: string;
+    parseError?: string;
+  };
+  costUsd: number;
+  model: string;
+  modelEffort: string | null;
+}
+
+/**
+ * bug-132 — writer for {@link DispatchTranscript}. Best-effort: never
+ * throws into the caller (observability layer must not fail the dispatch).
+ * Silent no-op when `cfg.pipelineRunId` is unset (tests that construct an
+ * InvokeAgent without a run id stay byte-identical).
+ *
+ * Atomic-write idiom (tmp-file + rename) borrowed from
+ * `state-persistence.ts:65-67` so partial writes never corrupt a
+ * concurrent reader.
+ */
+function writeDispatchTranscript(
+  cfg: CreateInvokeAgentConfig,
+  transcript: DispatchTranscript,
+): void {
+  if (!cfg.pipelineRunId) return;
+  const dir = join(
+    cfg.projectRoot,
+    ".claude",
+    "state",
+    cfg.pipelineRunId,
+    "dispatches",
+    transcript.featureId,
+  );
+  try {
+    mkdirSync(dir, { recursive: true });
+    // Auto-bump attemptN if a file already exists at the candidate slot.
+    // Callers may pass `args.attemptN` explicitly (preferred — retries are
+    // counter-driven), but until callers thread it, this auto-bump keeps
+    // retry-2 + retry-3 + ... from overwriting attempt-1's transcript.
+    // The dispatch order matches monotonic filesystem mtimes so the latest
+    // file is always the most-recent attempt.
+    let candidateN = transcript.attemptN;
+    while (
+      existsSync(join(dir, `${transcript.agent}-attempt-${candidateN}.json`))
+    ) {
+      candidateN += 1;
+    }
+    transcript.attemptN = candidateN;
+    const filename = `${transcript.agent}-attempt-${candidateN}.json`;
+    const tmpPath = join(dir, `.${filename}.tmp`);
+    const finalPath = join(dir, filename);
+    writeFileSync(tmpPath, JSON.stringify(transcript, null, 2), "utf8");
+    renameSync(tmpPath, finalPath);
+  } catch {
+    // Observability layer is best-effort — never crash the orchestrator on
+    // a write failure to .claude/state/. Mirror writeStallLogBreadcrumb.
   }
 }
 
@@ -1466,496 +1561,565 @@ async function runLlmAgent(
   cfg: CreateInvokeAgentConfig,
   queryFn: QueryFn,
 ): Promise<InvokeAgentResult> {
-  // bug-010 (legacy): PM's schema enum (AgentSequenceMember) deliberately
-  // included agents the factory hadn't shipped yet (security, devops) —
-  // design B intent per scaffolding/26-039-agent-expert.md. To avoid
-  // crashing the entire Mode B run when one of those agents was recruited,
-  // missing-config used to mark task COMPLETED + surface a warning.
-  //
-  // feat-064-followup-3 (2026-05-08) — flipped to FAILED. Empirical: with
-  // bug-fixer (feat-064) routing many bug-fix dispatches through a NEW
-  // agent that wasn't yet in the operator's ~/.claude/models.yaml, the
-  // legacy "skip-completed" behavior cascaded:
-  //   1. /fix-bugs dispatches bug-fixer
-  //   2. readModelConfig throws "No model resolved"
-  //   3. legacy path returned `taskStatus: completed`, $0 spend
-  //   4. fix-bugs-loop reported success → empty-merge guard rejected
-  //      (per bug-055) → status:pending → bug-073 convergence detector
-  //      escalated to failed at attempts=2 (wasting 1 retry slot)
-  //   5. Operator saw "all bugs failed" with NO clear signal that the
-  //      root cause was a missing model config
-  //
-  // Returning FAILED makes the missing-config signal explicit + lets the
-  // retry policy + max-attempts handle cascade prevention naturally
-  // (single failed task per attempt, not a runaway). Skip-completed
-  // behavior was designed before retry caps shipped.
-  let modelConfig: ModelConfig;
-  try {
-    modelConfig = readModelConfig(
-      agent,
-      cfg.projectRoot,
-      cfg.modelConfigOverride,
-    );
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    const reason = `agent '${agent}' not configured: ${msg.split("\n")[0]}`;
-    // eslint-disable-next-line no-console
-    console.warn(
-      `[runLlmAgent] ${reason}. Marking ${args.tasks.length} task(s) failed so the dispatch error propagates to bugs.yaml errorLog / feature retry-cap.`,
-    );
-    const failed: Record<string, "completed" | "failed"> = {};
-    const errors: Record<string, string> = {};
-    for (const t of args.tasks) {
-      failed[t.id] = "failed";
-      errors[t.id] = reason;
-    }
-    return {
-      taskStatus: failed,
-      errors,
-      costUsd: 0,
-      skippedReason: reason,
-      ...(isBuildAgent(agent) ? { lastWritingAgent: agent } : {}),
-    };
-  }
-
-  // Budget check FIRST — before building the prompt, so the stub's call
-  // count stays at zero when the tracker is already at cap.
-  cfg.budget.assertUnderBudget(modelConfig.budgetUsd);
-
-  // feat-024 Phase B: per-invocation AbortController. Resolved budget is
-  // either an explicit override (tests) or the per-agent value from the
-  // model config. `null` means no liveness probe (e.g. git-agent — but
-  // that path doesn't run an LLM anyway).
-  const stallTimeoutMs =
-    cfg.stallTimeoutMsOverride !== undefined
-      ? cfg.stallTimeoutMsOverride
-      : modelConfig.stallTimeoutMs;
-  const abortController = new AbortController();
-  const dispatchedAt = Date.now();
-  let lastKeepAliveAt = dispatchedAt;
-  let abortReason: string | null = null;
-
-  // bug-059 Phase B (2026-05-06): single setInterval handles BOTH wall-
-  // clock + keepalive deadline polling. Pre-fix had a separate
-  // setTimeout for wall-clock that missed its deadline under event-loop
-  // starvation. Consolidated here so both checks share a polling tick.
-  let keepaliveTimer: NodeJS.Timeout | null = null;
-
-  const checkIntervalMs = cfg.keepaliveCheckIntervalMs ?? 30_000;
-  const warnMs = cfg.keepaliveWarnMs ?? 90_000;
-  // bug-123 (2026-05-18): bumped from 300_000 (5min) → 600_000 (10min).
-  // The 300s threshold was calibrated against agent reasoning + lightweight
-  // tool calls and didn't account for the long Bash tool calls builders
-  // routinely make (`pnpm install` on cold worktree, `pnpm build`,
-  // `pnpm test --coverage`, `tsc --noEmit` on large monorepos). 10min still
-  // catches truly hung agents; the 5min false-positive class surfaced on
-  // gotribe-member-profile 2026-05-18 (keepalive-gap-308070ms during cold
-  // pnpm install). Per-agent + per-project overrides via keepaliveAbortMs
-  // option remain available; this is just the default.
-  const abortMs = cfg.keepaliveAbortMs ?? 600_000;
-  let warnedAt = 0;
-
-  // bug-059 Phase B (2026-05-06): both wall-clock + keepalive checks live
-  // in a single setInterval that polls every checkIntervalMs. Pre-fix,
-  // wall-clock was a one-shot setTimeout that missed its deadline under
-  // event-loop starvation (investigate-019 H4: bug-parity-tags-manage ran
-  // 26.25min when budget was 25min — setTimeout fired late). Polling +
-  // single-timer eliminates timer-queue starvation skew between two
-  // independent timers. Tests with `checkIntervalMs: 0` disable both
-  // checks (matches the legacy `stallTimeoutMs=null` semantic).
-  const wallDeadlineAt =
-    stallTimeoutMs && stallTimeoutMs > 0 ? Date.now() + stallTimeoutMs : null;
-  if (stallTimeoutMs !== null) {
-    // Keepalive watcher uses checkIntervalMs ticks. We allow tests to
-    // disable it by setting checkIntervalMs to 0.
-    if (checkIntervalMs > 0) {
-      keepaliveTimer = setInterval(() => {
-        // bug-059 Phase B: wall-clock polling lives in this same tick.
-        if (wallDeadlineAt !== null && Date.now() >= wallDeadlineAt) {
-          abortReason ??= `wall-clock-${stallTimeoutMs}ms`;
-          abortController.abort(abortReason);
-          return;
-        }
-        const sinceLast = Date.now() - lastKeepAliveAt;
-        if (sinceLast >= abortMs) {
-          abortReason ??= `keepalive-gap-${sinceLast}ms`;
-          abortController.abort(abortReason);
-          return;
-        }
-        if (sinceLast >= warnMs && warnedAt < lastKeepAliveAt) {
-          // eslint-disable-next-line no-console
-          console.warn(
-            `[runLlmAgent] ${agent} on ${args.featureContext.id}: no SDK message in ${Math.round(sinceLast / 1000)}s (warn threshold ${warnMs}ms)`,
-          );
-          warnedAt = lastKeepAliveAt;
-        }
-      }, checkIntervalMs);
-    }
-  }
-
-  function clearTimers(): void {
-    if (keepaliveTimer) {
-      clearInterval(keepaliveTimer);
-      keepaliveTimer = null;
-    }
-  }
-
-  const prompt = buildAgentPrompt(agent, args);
-  const options = buildAgentOptions(
+  // bug-132: per-dispatch transcript scaffolding. Declared at the top of
+  // the function so every return path flows through `captureReturn` (which
+  // mutates `transcript.output` from the result fields) + the trailing
+  // `finally` (which atomically writes the file). Inputs that aren't known
+  // yet (prompt, model) are populated downstream as soon as available; the
+  // helper writes whatever's set when the finally fires.
+  const transcript: DispatchTranscript = {
+    dispatchedAt: new Date().toISOString(),
+    completedAt: null,
     agent,
-    args,
-    cfg,
-    modelConfig,
-    abortController,
-  );
+    featureId: args.featureContext.id,
+    taskIds: args.tasks.map((t) => t.id),
+    attemptN: args.attemptN ?? 1,
+    input: {
+      prompt: "",
+      retryContext: args.retryContext ?? null,
+      preLoadedContext: args.preLoadedContext ?? null,
+    },
+    output: {},
+    costUsd: 0,
+    model: "unknown",
+    modelEffort: null,
+  };
+  const captureReturn = (value: InvokeAgentResult): InvokeAgentResult => {
+    transcript.completedAt = new Date().toISOString();
+    transcript.costUsd = value.costUsd;
+    transcript.output = {
+      taskStatus: value.taskStatus,
+      errors: value.errors,
+      ...(value.lastWritingAgent !== undefined
+        ? { lastWritingAgent: value.lastWritingAgent }
+        : {}),
+      ...(value.genuineProductBugs !== undefined
+        ? { genuineProductBugs: value.genuineProductBugs }
+        : {}),
+      ...(value.skippedReason !== undefined
+        ? { skippedReason: value.skippedReason }
+        : {}),
+      ...(value.reviewerOutput !== undefined
+        ? { reviewerOutput: value.reviewerOutput }
+        : {}),
+    };
+    return value;
+  };
 
-  let result: SDKResultMessage | undefined;
-  let queryThrew: Error | null = null;
   try {
-    const q = queryFn({ prompt, options });
-    for await (const msg of q as AsyncIterable<SDKMessage>) {
-      // feat-024 Phase B: ANY SDK message resets the keepalive clock.
-      // Includes 'keep_alive', 'assistant', 'tool_progress', system
-      // events, etc. — anything that proves the SDK is alive.
-      lastKeepAliveAt = Date.now();
+    // bug-010 (legacy): PM's schema enum (AgentSequenceMember) deliberately
+    // included agents the factory hadn't shipped yet (security, devops) —
+    // design B intent per scaffolding/26-039-agent-expert.md. To avoid
+    // crashing the entire Mode B run when one of those agents was recruited,
+    // missing-config used to mark task COMPLETED + surface a warning.
+    //
+    // feat-064-followup-3 (2026-05-08) — flipped to FAILED. Empirical: with
+    // bug-fixer (feat-064) routing many bug-fix dispatches through a NEW
+    // agent that wasn't yet in the operator's ~/.claude/models.yaml, the
+    // legacy "skip-completed" behavior cascaded:
+    //   1. /fix-bugs dispatches bug-fixer
+    //   2. readModelConfig throws "No model resolved"
+    //   3. legacy path returned `taskStatus: completed`, $0 spend
+    //   4. fix-bugs-loop reported success → empty-merge guard rejected
+    //      (per bug-055) → status:pending → bug-073 convergence detector
+    //      escalated to failed at attempts=2 (wasting 1 retry slot)
+    //   5. Operator saw "all bugs failed" with NO clear signal that the
+    //      root cause was a missing model config
+    //
+    // Returning FAILED makes the missing-config signal explicit + lets the
+    // retry policy + max-attempts handle cascade prevention naturally
+    // (single failed task per attempt, not a runaway). Skip-completed
+    // behavior was designed before retry caps shipped.
+    let modelConfig: ModelConfig;
+    try {
+      modelConfig = readModelConfig(
+        agent,
+        cfg.projectRoot,
+        cfg.modelConfigOverride,
+      );
+      // bug-132: surface model + effort on the transcript as soon as
+      // they're resolved (before any return path that knows them).
+      transcript.model = modelConfig.model;
+      transcript.modelEffort = modelConfig.effort;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const reason = `agent '${agent}' not configured: ${msg.split("\n")[0]}`;
+      // eslint-disable-next-line no-console
+      console.warn(
+        `[runLlmAgent] ${reason}. Marking ${args.tasks.length} task(s) failed so the dispatch error propagates to bugs.yaml errorLog / feature retry-cap.`,
+      );
+      const failed: Record<string, "completed" | "failed"> = {};
+      const errors: Record<string, string> = {};
+      for (const t of args.tasks) {
+        failed[t.id] = "failed";
+        errors[t.id] = reason;
+      }
+      return captureReturn({
+        taskStatus: failed,
+        errors,
+        costUsd: 0,
+        skippedReason: reason,
+        ...(isBuildAgent(agent) ? { lastWritingAgent: agent } : {}),
+      });
+    }
 
-      // feat-024 Phase C: route Claude Max five-hour / seven-day rate
-      // limits into the pause-trigger hook. We DO NOT abort the SDK here
-      // — the hook decides (it'll typically pauseRun + propagate).
-      //
-      // feat-030 Phase B + C: ALL rate_limit_events are persisted to
-      // <runId>/rate-limit-events.ndjson regardless of status. The pause
-      // hook fires only on status === 'rejected' for hard-limit types
-      // (five_hour, seven_day, seven_day_opus, seven_day_sonnet).
-      // 'allowed_warning' events log a console warning but do not pause
-      // — they're the early-warning surface investigate-010 §F1 said
-      // we were dropping.
-      if (msg.type === "rate_limit_event") {
-        // Wide cast — the SDK's own type uses snake_case but we don't
-        // import the type here to keep this layer SDK-version-tolerant.
-        const evt = msg as unknown as {
-          rate_limit_info?: {
-            rateLimitType?: string;
-            resetsAt?: number;
-            status?: "allowed" | "allowed_warning" | "rejected";
-            utilization?: number;
-            surpassedThreshold?: number;
-            overageStatus?: "allowed" | "allowed_warning" | "rejected";
-            isUsingOverage?: boolean;
-          };
-        };
-        const info = evt.rate_limit_info ?? {};
-        const rateLimitType = info.rateLimitType ?? "";
-        const status = info.status ?? "";
-        const HARD_LIMITS = [
-          "five_hour",
-          "seven_day",
-          "seven_day_opus",
-          "seven_day_sonnet",
-        ];
-        const isHardLimit = HARD_LIMITS.includes(rateLimitType);
+    // Budget check FIRST — before building the prompt, so the stub's call
+    // count stays at zero when the tracker is already at cap.
+    cfg.budget.assertUnderBudget(modelConfig.budgetUsd);
 
-        // Persist breadcrumb regardless of status — closes the F7 gap
-        // (no historical record of warning events).
-        writeRateLimitEventBreadcrumb(cfg, {
-          featureId: args.featureContext.id,
-          agent,
-          rateLimitType,
-          status,
-          ...(info.utilization !== undefined
-            ? { utilization: info.utilization }
-            : {}),
-          ...(info.surpassedThreshold !== undefined
-            ? { surpassedThreshold: info.surpassedThreshold }
-            : {}),
-          ...(info.resetsAt !== undefined ? { resetsAt: info.resetsAt } : {}),
-          ...(info.overageStatus ? { overageStatus: info.overageStatus } : {}),
-          ...(info.isUsingOverage !== undefined
-            ? { isUsingOverage: info.isUsingOverage }
-            : {}),
-        });
+    // feat-024 Phase B: per-invocation AbortController. Resolved budget is
+    // either an explicit override (tests) or the per-agent value from the
+    // model config. `null` means no liveness probe (e.g. git-agent — but
+    // that path doesn't run an LLM anyway).
+    const stallTimeoutMs =
+      cfg.stallTimeoutMsOverride !== undefined
+        ? cfg.stallTimeoutMsOverride
+        : modelConfig.stallTimeoutMs;
+    const abortController = new AbortController();
+    const dispatchedAt = Date.now();
+    let lastKeepAliveAt = dispatchedAt;
+    let abortReason: string | null = null;
 
-        if (isHardLimit && status === "allowed_warning") {
-          const pct =
-            info.utilization !== undefined
-              ? `${Math.round(info.utilization * 100)}%`
-              : "?%";
-          console.warn(
-            `[runLlmAgent] rate-limit warning: ${rateLimitType} at ${pct} — pausing soon`,
-          );
-          // Breadcrumb only; do NOT pause.
-        } else if (
-          isHardLimit &&
-          status === "rejected" &&
-          // bug-052 follow-up (2026-05-05): when overage tier is `allowed`
-          // AND currently `using=true`, the SDK has auto-routed THIS call
-          // through overage — the rate-limit-event still fires (because
-          // the underlying Max bucket IS rejected), but the call succeeded
-          // via overage billing. Pausing here would halt a run that's
-          // actually progressing. Only pause when overage is unavailable
-          // (status !== "allowed") OR not active (using === false). When
-          // overage exhausts ($ runs out → status flips to "rejected"),
-          // pause fires correctly on the next event.
-          !(info.overageStatus === "allowed" && info.isUsingOverage === true) &&
-          cfg.onRateLimitPause
-        ) {
-          try {
-            const pauseInfo: {
-              rateLimitType: string;
+    // bug-059 Phase B (2026-05-06): single setInterval handles BOTH wall-
+    // clock + keepalive deadline polling. Pre-fix had a separate
+    // setTimeout for wall-clock that missed its deadline under event-loop
+    // starvation. Consolidated here so both checks share a polling tick.
+    let keepaliveTimer: NodeJS.Timeout | null = null;
+
+    const checkIntervalMs = cfg.keepaliveCheckIntervalMs ?? 30_000;
+    const warnMs = cfg.keepaliveWarnMs ?? 90_000;
+    // bug-123 (2026-05-18): bumped from 300_000 (5min) → 600_000 (10min).
+    // The 300s threshold was calibrated against agent reasoning + lightweight
+    // tool calls and didn't account for the long Bash tool calls builders
+    // routinely make (`pnpm install` on cold worktree, `pnpm build`,
+    // `pnpm test --coverage`, `tsc --noEmit` on large monorepos). 10min still
+    // catches truly hung agents; the 5min false-positive class surfaced on
+    // gotribe-member-profile 2026-05-18 (keepalive-gap-308070ms during cold
+    // pnpm install). Per-agent + per-project overrides via keepaliveAbortMs
+    // option remain available; this is just the default.
+    const abortMs = cfg.keepaliveAbortMs ?? 600_000;
+    let warnedAt = 0;
+
+    // bug-059 Phase B (2026-05-06): both wall-clock + keepalive checks live
+    // in a single setInterval that polls every checkIntervalMs. Pre-fix,
+    // wall-clock was a one-shot setTimeout that missed its deadline under
+    // event-loop starvation (investigate-019 H4: bug-parity-tags-manage ran
+    // 26.25min when budget was 25min — setTimeout fired late). Polling +
+    // single-timer eliminates timer-queue starvation skew between two
+    // independent timers. Tests with `checkIntervalMs: 0` disable both
+    // checks (matches the legacy `stallTimeoutMs=null` semantic).
+    const wallDeadlineAt =
+      stallTimeoutMs && stallTimeoutMs > 0 ? Date.now() + stallTimeoutMs : null;
+    if (stallTimeoutMs !== null) {
+      // Keepalive watcher uses checkIntervalMs ticks. We allow tests to
+      // disable it by setting checkIntervalMs to 0.
+      if (checkIntervalMs > 0) {
+        keepaliveTimer = setInterval(() => {
+          // bug-059 Phase B: wall-clock polling lives in this same tick.
+          if (wallDeadlineAt !== null && Date.now() >= wallDeadlineAt) {
+            abortReason ??= `wall-clock-${stallTimeoutMs}ms`;
+            abortController.abort(abortReason);
+            return;
+          }
+          const sinceLast = Date.now() - lastKeepAliveAt;
+          if (sinceLast >= abortMs) {
+            abortReason ??= `keepalive-gap-${sinceLast}ms`;
+            abortController.abort(abortReason);
+            return;
+          }
+          if (sinceLast >= warnMs && warnedAt < lastKeepAliveAt) {
+            // eslint-disable-next-line no-console
+            console.warn(
+              `[runLlmAgent] ${agent} on ${args.featureContext.id}: no SDK message in ${Math.round(sinceLast / 1000)}s (warn threshold ${warnMs}ms)`,
+            );
+            warnedAt = lastKeepAliveAt;
+          }
+        }, checkIntervalMs);
+      }
+    }
+
+    function clearTimers(): void {
+      if (keepaliveTimer) {
+        clearInterval(keepaliveTimer);
+        keepaliveTimer = null;
+      }
+    }
+
+    const prompt = buildAgentPrompt(agent, args);
+    // bug-132: surface the built prompt on the transcript so post-hoc
+    // diagnosis can see exactly what the agent received (system prompt
+    // is byte-identical via SDK prompt caching and is NOT included here
+    // by design — what varies dispatch-to-dispatch is this `prompt`).
+    transcript.input.prompt = prompt;
+    const options = buildAgentOptions(
+      agent,
+      args,
+      cfg,
+      modelConfig,
+      abortController,
+    );
+
+    let result: SDKResultMessage | undefined;
+    let queryThrew: Error | null = null;
+    try {
+      const q = queryFn({ prompt, options });
+      for await (const msg of q as AsyncIterable<SDKMessage>) {
+        // feat-024 Phase B: ANY SDK message resets the keepalive clock.
+        // Includes 'keep_alive', 'assistant', 'tool_progress', system
+        // events, etc. — anything that proves the SDK is alive.
+        lastKeepAliveAt = Date.now();
+
+        // feat-024 Phase C: route Claude Max five-hour / seven-day rate
+        // limits into the pause-trigger hook. We DO NOT abort the SDK here
+        // — the hook decides (it'll typically pauseRun + propagate).
+        //
+        // feat-030 Phase B + C: ALL rate_limit_events are persisted to
+        // <runId>/rate-limit-events.ndjson regardless of status. The pause
+        // hook fires only on status === 'rejected' for hard-limit types
+        // (five_hour, seven_day, seven_day_opus, seven_day_sonnet).
+        // 'allowed_warning' events log a console warning but do not pause
+        // — they're the early-warning surface investigate-010 §F1 said
+        // we were dropping.
+        if (msg.type === "rate_limit_event") {
+          // Wide cast — the SDK's own type uses snake_case but we don't
+          // import the type here to keep this layer SDK-version-tolerant.
+          const evt = msg as unknown as {
+            rate_limit_info?: {
+              rateLimitType?: string;
               resetsAt?: number;
+              status?: "allowed" | "allowed_warning" | "rejected";
               utilization?: number;
+              surpassedThreshold?: number;
               overageStatus?: "allowed" | "allowed_warning" | "rejected";
               isUsingOverage?: boolean;
-            } = { rateLimitType };
-            if (info.resetsAt !== undefined) pauseInfo.resetsAt = info.resetsAt;
-            if (info.utilization !== undefined) {
-              pauseInfo.utilization = info.utilization;
+            };
+          };
+          const info = evt.rate_limit_info ?? {};
+          const rateLimitType = info.rateLimitType ?? "";
+          const status = info.status ?? "";
+          const HARD_LIMITS = [
+            "five_hour",
+            "seven_day",
+            "seven_day_opus",
+            "seven_day_sonnet",
+          ];
+          const isHardLimit = HARD_LIMITS.includes(rateLimitType);
+
+          // Persist breadcrumb regardless of status — closes the F7 gap
+          // (no historical record of warning events).
+          writeRateLimitEventBreadcrumb(cfg, {
+            featureId: args.featureContext.id,
+            agent,
+            rateLimitType,
+            status,
+            ...(info.utilization !== undefined
+              ? { utilization: info.utilization }
+              : {}),
+            ...(info.surpassedThreshold !== undefined
+              ? { surpassedThreshold: info.surpassedThreshold }
+              : {}),
+            ...(info.resetsAt !== undefined ? { resetsAt: info.resetsAt } : {}),
+            ...(info.overageStatus
+              ? { overageStatus: info.overageStatus }
+              : {}),
+            ...(info.isUsingOverage !== undefined
+              ? { isUsingOverage: info.isUsingOverage }
+              : {}),
+          });
+
+          if (isHardLimit && status === "allowed_warning") {
+            const pct =
+              info.utilization !== undefined
+                ? `${Math.round(info.utilization * 100)}%`
+                : "?%";
+            console.warn(
+              `[runLlmAgent] rate-limit warning: ${rateLimitType} at ${pct} — pausing soon`,
+            );
+            // Breadcrumb only; do NOT pause.
+          } else if (
+            isHardLimit &&
+            status === "rejected" &&
+            // bug-052 follow-up (2026-05-05): when overage tier is `allowed`
+            // AND currently `using=true`, the SDK has auto-routed THIS call
+            // through overage — the rate-limit-event still fires (because
+            // the underlying Max bucket IS rejected), but the call succeeded
+            // via overage billing. Pausing here would halt a run that's
+            // actually progressing. Only pause when overage is unavailable
+            // (status !== "allowed") OR not active (using === false). When
+            // overage exhausts ($ runs out → status flips to "rejected"),
+            // pause fires correctly on the next event.
+            !(
+              info.overageStatus === "allowed" && info.isUsingOverage === true
+            ) &&
+            cfg.onRateLimitPause
+          ) {
+            try {
+              const pauseInfo: {
+                rateLimitType: string;
+                resetsAt?: number;
+                utilization?: number;
+                overageStatus?: "allowed" | "allowed_warning" | "rejected";
+                isUsingOverage?: boolean;
+              } = { rateLimitType };
+              if (info.resetsAt !== undefined)
+                pauseInfo.resetsAt = info.resetsAt;
+              if (info.utilization !== undefined) {
+                pauseInfo.utilization = info.utilization;
+              }
+              if (info.overageStatus)
+                pauseInfo.overageStatus = info.overageStatus;
+              if (info.isUsingOverage !== undefined) {
+                pauseInfo.isUsingOverage = info.isUsingOverage;
+              }
+              await cfg.onRateLimitPause(pauseInfo);
+            } catch (err) {
+              // bug-022: re-throw PauseSignal — it's the hook's success path,
+              // not a failure. Swallowing it would let the SDK loop continue
+              // past the rate-limit event, complete the agent, advance
+              // orchestrator state, and only halt at the NEXT iteration's
+              // sentinel poll — overwriting the original cause with
+              // reason="user-request". Other errors stay swallowed (a buggy
+              // hook shouldn't crash the SDK loop).
+              if (err instanceof PauseSignal) throw err;
+              /* swallow — pause helper failures shouldn't crash the loop */
             }
-            if (info.overageStatus)
-              pauseInfo.overageStatus = info.overageStatus;
-            if (info.isUsingOverage !== undefined) {
-              pauseInfo.isUsingOverage = info.isUsingOverage;
-            }
-            await cfg.onRateLimitPause(pauseInfo);
-          } catch (err) {
-            // bug-022: re-throw PauseSignal — it's the hook's success path,
-            // not a failure. Swallowing it would let the SDK loop continue
-            // past the rate-limit event, complete the agent, advance
-            // orchestrator state, and only halt at the NEXT iteration's
-            // sentinel poll — overwriting the original cause with
-            // reason="user-request". Other errors stay swallowed (a buggy
-            // hook shouldn't crash the SDK loop).
-            if (err instanceof PauseSignal) throw err;
-            /* swallow — pause helper failures shouldn't crash the loop */
           }
         }
-      }
 
-      // feat-024 Phase C: route auth-failed errors on assistant messages
-      // into the pause-trigger hook.
-      if (msg.type === "assistant") {
-        const am = msg as unknown as { error?: string };
-        if (am.error === "authentication_failed" && cfg.onAuthFailedPause) {
-          try {
-            await cfg.onAuthFailedPause({ detail: am.error });
-          } catch (err) {
-            // bug-022: re-throw PauseSignal — see onRateLimitPause catch.
-            if (err instanceof PauseSignal) throw err;
-            /* same — never fail the loop on a pause-helper bug */
+        // feat-024 Phase C: route auth-failed errors on assistant messages
+        // into the pause-trigger hook.
+        if (msg.type === "assistant") {
+          const am = msg as unknown as { error?: string };
+          if (am.error === "authentication_failed" && cfg.onAuthFailedPause) {
+            try {
+              await cfg.onAuthFailedPause({ detail: am.error });
+            } catch (err) {
+              // bug-022: re-throw PauseSignal — see onRateLimitPause catch.
+              if (err instanceof PauseSignal) throw err;
+              /* same — never fail the loop on a pause-helper bug */
+            }
           }
         }
-      }
 
-      if (msg.type === "result") {
-        result = msg;
-        break;
+        if (msg.type === "result") {
+          result = msg;
+          break;
+        }
       }
-    }
-  } catch (err) {
-    // bug-022: PauseSignal from a pause-hook re-throw bubbles up through
-    // this outer for-await catch. Without this re-throw, queryThrew swallows
-    // it and the agent appears to "fail" with the pause message, which
-    // hides the real cause AND lets runFeature treat it as a task failure
-    // (retry budget burn). PauseSignal must propagate to cli.ts for
-    // exit 0 + the original reason in paused.json.
-    if (err instanceof PauseSignal) {
+    } catch (err) {
+      // bug-022: PauseSignal from a pause-hook re-throw bubbles up through
+      // this outer for-await catch. Without this re-throw, queryThrew swallows
+      // it and the agent appears to "fail" with the pause message, which
+      // hides the real cause AND lets runFeature treat it as a task failure
+      // (retry budget burn). PauseSignal must propagate to cli.ts for
+      // exit 0 + the original reason in paused.json.
+      if (err instanceof PauseSignal) {
+        clearTimers();
+        throw err;
+      }
+      queryThrew = err instanceof Error ? err : new Error(String(err));
+    } finally {
       clearTimers();
-      throw err;
     }
-    queryThrew = err instanceof Error ? err : new Error(String(err));
-  } finally {
-    clearTimers();
-  }
 
-  // feat-024 Phase B: classify aborts. If an abort fired, treat as
-  // error_stall_timeout regardless of whether the SDK threw or simply
-  // exited the iterator.
-  if (abortController.signal.aborted) {
-    const reason = abortReason ?? "abort";
-    writeStallLogBreadcrumb(cfg, {
-      featureId: args.featureContext.id,
-      agent,
-      dispatchedAt,
-      lastKeepAliveAt,
-      abortReason: reason,
-      wallTimeMs: Date.now() - dispatchedAt,
-    });
-    // Phase C: optional strict-mode pause hook. Failures-or-not, we still
-    // mark the feature failed in lenient mode (the hook decides whether
-    // to ALSO write paused.json).
-    if (cfg.onStallTimeoutPause) {
-      try {
-        await cfg.onStallTimeoutPause({
-          agent,
-          featureId: args.featureContext.id,
-          abortReason: reason,
-          lastKeepAliveAt,
-          dispatchedAt,
-        });
-      } catch (err) {
-        // bug-022: re-throw PauseSignal — see onRateLimitPause catch.
-        if (err instanceof PauseSignal) throw err;
-        /* swallow */
+    // feat-024 Phase B: classify aborts. If an abort fired, treat as
+    // error_stall_timeout regardless of whether the SDK threw or simply
+    // exited the iterator.
+    if (abortController.signal.aborted) {
+      const reason = abortReason ?? "abort";
+      writeStallLogBreadcrumb(cfg, {
+        featureId: args.featureContext.id,
+        agent,
+        dispatchedAt,
+        lastKeepAliveAt,
+        abortReason: reason,
+        wallTimeMs: Date.now() - dispatchedAt,
+      });
+      // Phase C: optional strict-mode pause hook. Failures-or-not, we still
+      // mark the feature failed in lenient mode (the hook decides whether
+      // to ALSO write paused.json).
+      if (cfg.onStallTimeoutPause) {
+        try {
+          await cfg.onStallTimeoutPause({
+            agent,
+            featureId: args.featureContext.id,
+            abortReason: reason,
+            lastKeepAliveAt,
+            dispatchedAt,
+          });
+        } catch (err) {
+          // bug-022: re-throw PauseSignal — see onRateLimitPause catch.
+          if (err instanceof PauseSignal) throw err;
+          /* swallow */
+        }
       }
-    }
-    const failed: Record<string, "completed" | "failed"> = {};
-    const errors: Record<string, string> = {};
-    for (const t of args.tasks) {
-      failed[t.id] = "failed";
-      errors[t.id] = `error_stall_timeout: ${reason}`;
-    }
-
-    // bug-127: even on stall-timeout, run the tester-diff audit to catch
-    // uncommitted bug-024 mods + suspicious test mutations that would
-    // otherwise slip through. baseRef=HEAD → diffs the worktree's
-    // uncommitted state against the last commit (covers the partial-output
-    // case the empirical motivator hit — gotribe-tribe-chat 2026-05-18
-    // feat-channel-view tester stalled with packages/types + packages/ui-kit
-    // .js-extension strips uncommitted).
-    if (agent === "tester") {
-      injectAuditViolations(args.cwd, "HEAD", false, errors);
-    }
-
-    return {
-      taskStatus: failed,
-      errors,
-      costUsd: 0,
-      ...(isBuildAgent(agent) ? { lastWritingAgent: agent } : {}),
-    };
-  }
-
-  if (queryThrew) {
-    const msg = queryThrew.message;
-    const failed: Record<string, "completed" | "failed"> = {};
-    const errors: Record<string, string> = {};
-    for (const t of args.tasks) {
-      failed[t.id] = "failed";
-      errors[t.id] = `query threw: ${msg}`;
-    }
-    return {
-      taskStatus: failed,
-      errors,
-      costUsd: 0,
-      ...(isBuildAgent(agent) ? { lastWritingAgent: agent } : {}),
-    };
-  }
-
-  if (!result) {
-    const failed: Record<string, "completed" | "failed"> = {};
-    const errors: Record<string, string> = {};
-    for (const t of args.tasks) {
-      failed[t.id] = "failed";
-      errors[t.id] = "SDK stream ended without a 'result' message";
-    }
-    return {
-      taskStatus: failed,
-      errors,
-      costUsd: 0,
-      ...(isBuildAgent(agent) ? { lastWritingAgent: agent } : {}),
-    };
-  }
-
-  cfg.budget.record(result.total_cost_usd);
-
-  // feat-030 Phase D: capture per-model breakdown for forecast telemetry.
-  // result.modelUsage shape matches @anthropic-ai/claude-agent-sdk::ModelUsage
-  // (sdk.d.ts:1050). Always-write — empty modelUsage is harmless (no-op).
-  if (result.modelUsage) {
-    cfg.budget.recordModelBreakdown(
-      result.modelUsage as unknown as Parameters<
-        typeof cfg.budget.recordModelBreakdown
-      >[0],
-    );
-  }
-
-  if (result.subtype !== "success") {
-    const failed: Record<string, "completed" | "failed"> = {};
-    const errors: Record<string, string> = {};
-    for (const t of args.tasks) {
-      failed[t.id] = "failed";
-      errors[t.id] = result.subtype;
-    }
-    return {
-      taskStatus: failed,
-      errors,
-      costUsd: result.total_cost_usd,
-      ...(isBuildAgent(agent) ? { lastWritingAgent: agent } : {}),
-    };
-  }
-
-  // success subtype — parse + translate
-  const extracted = extractStructuredOutput(result);
-  if (!extracted.ok) {
-    // bug-004: surface a precise reason instead of the silent
-    // "no parseable outcome JSON" message that historically cost $6+ per
-    // debug session.
-    const failed: Record<string, "completed" | "failed"> = {};
-    const errors: Record<string, string> = {};
-    for (const t of args.tasks) {
-      failed[t.id] = "failed";
-      errors[t.id] =
-        `agent produced no parseable outcome JSON: ${extracted.reason}`;
-    }
-    return {
-      taskStatus: failed,
-      errors,
-      costUsd: result.total_cost_usd,
-      ...(isBuildAgent(agent) ? { lastWritingAgent: agent } : {}),
-    };
-  }
-  const translated = translateOutcomes(extracted.parsed, args.tasks);
-
-  // bug-109: when the dispatched agent is the reviewer, parse its full
-  // ReviewerOutput so feature-graph can route retries to the named
-  // builders. Falls through silently when the JSON doesn't validate
-  // (legacy reviewers / hand-stubbed agents in tests).
-  let reviewerOutput: ReviewerOutputType | undefined;
-  if (agent === "reviewer") {
-    const parsed = ReviewerOutputSchema.safeParse(extracted.parsed);
-    if (parsed.success) reviewerOutput = parsed.data;
-  }
-
-  // investigate-023 M-D: run the tester-diff audit on the normal-completion
-  // path. baseRef=HEAD~5 → diffs the last 5 commits + uncommitted state
-  // (typical tester emits 1-3 commits; 5 gives headroom without picking up
-  // prior builder noise). genuineProductBugsFlagged = true when the tester's
-  // outcome JSON has populated `genuineProductBugs` array (per TesterOutput
-  // contract) — in that case violations downgrade to warnings since the
-  // tester acknowledged the product bug. Otherwise violations are blocking
-  // and mark every task failed so the dispatch routes back to the builder
-  // OR forces the tester to acknowledge.
-  // bug-121: surface the structured `genuineProductBugs[]` array (not just
-  // a boolean) when the agent is the tester so feature-graph's per-task
-  // retry block can route bug-bearing failures back to the originating
-  // builder rather than burn tester retries.
-  let genuineProductBugs: GenuineProductBugType[] | undefined;
-  if (agent === "tester") {
-    genuineProductBugs = parseGenuineProductBugs(extracted.parsed);
-    const flagged = (genuineProductBugs?.length ?? 0) > 0;
-    const audited = injectAuditViolations(
-      args.cwd,
-      "HEAD~5",
-      flagged,
-      translated.errors,
-    );
-    if (audited > 0 && !flagged) {
-      // Mark every task failed so the dispatch propagates the violations.
+      const failed: Record<string, "completed" | "failed"> = {};
+      const errors: Record<string, string> = {};
       for (const t of args.tasks) {
-        translated.taskStatus[t.id] = "failed";
+        failed[t.id] = "failed";
+        errors[t.id] = `error_stall_timeout: ${reason}`;
+      }
+
+      // bug-127: even on stall-timeout, run the tester-diff audit to catch
+      // uncommitted bug-024 mods + suspicious test mutations that would
+      // otherwise slip through. baseRef=HEAD → diffs the worktree's
+      // uncommitted state against the last commit (covers the partial-output
+      // case the empirical motivator hit — gotribe-tribe-chat 2026-05-18
+      // feat-channel-view tester stalled with packages/types + packages/ui-kit
+      // .js-extension strips uncommitted).
+      if (agent === "tester") {
+        injectAuditViolations(args.cwd, "HEAD", false, errors);
+      }
+
+      return captureReturn({
+        taskStatus: failed,
+        errors,
+        costUsd: 0,
+        ...(isBuildAgent(agent) ? { lastWritingAgent: agent } : {}),
+      });
+    }
+
+    if (queryThrew) {
+      const msg = queryThrew.message;
+      const failed: Record<string, "completed" | "failed"> = {};
+      const errors: Record<string, string> = {};
+      for (const t of args.tasks) {
+        failed[t.id] = "failed";
+        errors[t.id] = `query threw: ${msg}`;
+      }
+      return captureReturn({
+        taskStatus: failed,
+        errors,
+        costUsd: 0,
+        ...(isBuildAgent(agent) ? { lastWritingAgent: agent } : {}),
+      });
+    }
+
+    if (!result) {
+      const failed: Record<string, "completed" | "failed"> = {};
+      const errors: Record<string, string> = {};
+      for (const t of args.tasks) {
+        failed[t.id] = "failed";
+        errors[t.id] = "SDK stream ended without a 'result' message";
+      }
+      return captureReturn({
+        taskStatus: failed,
+        errors,
+        costUsd: 0,
+        ...(isBuildAgent(agent) ? { lastWritingAgent: agent } : {}),
+      });
+    }
+
+    cfg.budget.record(result.total_cost_usd);
+
+    // feat-030 Phase D: capture per-model breakdown for forecast telemetry.
+    // result.modelUsage shape matches @anthropic-ai/claude-agent-sdk::ModelUsage
+    // (sdk.d.ts:1050). Always-write — empty modelUsage is harmless (no-op).
+    if (result.modelUsage) {
+      cfg.budget.recordModelBreakdown(
+        result.modelUsage as unknown as Parameters<
+          typeof cfg.budget.recordModelBreakdown
+        >[0],
+      );
+    }
+
+    if (result.subtype !== "success") {
+      const failed: Record<string, "completed" | "failed"> = {};
+      const errors: Record<string, string> = {};
+      for (const t of args.tasks) {
+        failed[t.id] = "failed";
+        errors[t.id] = result.subtype;
+      }
+      return captureReturn({
+        taskStatus: failed,
+        errors,
+        costUsd: result.total_cost_usd,
+        ...(isBuildAgent(agent) ? { lastWritingAgent: agent } : {}),
+      });
+    }
+
+    // success subtype — parse + translate
+    const extracted = extractStructuredOutput(result);
+    if (!extracted.ok) {
+      // bug-004: surface a precise reason instead of the silent
+      // "no parseable outcome JSON" message that historically cost $6+ per
+      // debug session.
+      const failed: Record<string, "completed" | "failed"> = {};
+      const errors: Record<string, string> = {};
+      for (const t of args.tasks) {
+        failed[t.id] = "failed";
+        errors[t.id] =
+          `agent produced no parseable outcome JSON: ${extracted.reason}`;
+      }
+      return captureReturn({
+        taskStatus: failed,
+        errors,
+        costUsd: result.total_cost_usd,
+        ...(isBuildAgent(agent) ? { lastWritingAgent: agent } : {}),
+      });
+    }
+    const translated = translateOutcomes(extracted.parsed, args.tasks);
+
+    // bug-109: when the dispatched agent is the reviewer, parse its full
+    // ReviewerOutput so feature-graph can route retries to the named
+    // builders. Falls through silently when the JSON doesn't validate
+    // (legacy reviewers / hand-stubbed agents in tests).
+    let reviewerOutput: ReviewerOutputType | undefined;
+    if (agent === "reviewer") {
+      const parsed = ReviewerOutputSchema.safeParse(extracted.parsed);
+      if (parsed.success) reviewerOutput = parsed.data;
+    }
+
+    // investigate-023 M-D: run the tester-diff audit on the normal-completion
+    // path. baseRef=HEAD~5 → diffs the last 5 commits + uncommitted state
+    // (typical tester emits 1-3 commits; 5 gives headroom without picking up
+    // prior builder noise). genuineProductBugsFlagged = true when the tester's
+    // outcome JSON has populated `genuineProductBugs` array (per TesterOutput
+    // contract) — in that case violations downgrade to warnings since the
+    // tester acknowledged the product bug. Otherwise violations are blocking
+    // and mark every task failed so the dispatch routes back to the builder
+    // OR forces the tester to acknowledge.
+    // bug-121: surface the structured `genuineProductBugs[]` array (not just
+    // a boolean) when the agent is the tester so feature-graph's per-task
+    // retry block can route bug-bearing failures back to the originating
+    // builder rather than burn tester retries.
+    let genuineProductBugs: GenuineProductBugType[] | undefined;
+    if (agent === "tester") {
+      genuineProductBugs = parseGenuineProductBugs(extracted.parsed);
+      const flagged = (genuineProductBugs?.length ?? 0) > 0;
+      const audited = injectAuditViolations(
+        args.cwd,
+        "HEAD~5",
+        flagged,
+        translated.errors,
+      );
+      if (audited > 0 && !flagged) {
+        // Mark every task failed so the dispatch propagates the violations.
+        for (const t of args.tasks) {
+          translated.taskStatus[t.id] = "failed";
+        }
       }
     }
-  }
 
-  return {
-    taskStatus: translated.taskStatus,
-    errors: translated.errors,
-    costUsd: result.total_cost_usd,
-    ...(reviewerOutput !== undefined ? { reviewerOutput } : {}),
-    ...(genuineProductBugs && genuineProductBugs.length > 0
-      ? { genuineProductBugs }
-      : {}),
-    ...(isBuildAgent(agent) ? { lastWritingAgent: agent } : {}),
-  };
+    return captureReturn({
+      taskStatus: translated.taskStatus,
+      errors: translated.errors,
+      costUsd: result.total_cost_usd,
+      ...(reviewerOutput !== undefined ? { reviewerOutput } : {}),
+      ...(genuineProductBugs && genuineProductBugs.length > 0
+        ? { genuineProductBugs }
+        : {}),
+      ...(isBuildAgent(agent) ? { lastWritingAgent: agent } : {}),
+    });
+  } finally {
+    // bug-132: persist the dispatch transcript regardless of return path.
+    // captureReturn() has already populated transcript.output + costUsd
+    // for normal returns; for an UNHANDLED throw escaping runLlmAgent, the
+    // transcript still records what we know (dispatchedAt + agent + featureId
+    // + attemptN + input.prompt-if-set + model-if-set), with completedAt left
+    // null + output empty. Better partial than nothing.
+    writeDispatchTranscript(cfg, transcript);
+  }
 }
 
 /**
