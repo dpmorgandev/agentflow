@@ -2102,8 +2102,32 @@ async function runLlmAgent(
       );
       if (audited > 0 && !flagged) {
         // Mark every task failed so the dispatch propagates the violations.
+        //
+        // bug-134 (2026-05-19): also stamp the audit summary onto every
+        // task's per-task error entry. injectAuditViolations only stamps
+        // PRE-EXISTING error keys (the `for (k of Object.keys(errors))`
+        // loop above) + a `_audit` sentinel when errors was empty. When
+        // the tester reported every task as `tasksCompleted` (no failed
+        // tasks → `translated.errors === {}`), neither path lands on the
+        // per-task keys we're now flipping to failed. Feature-graph's
+        // per-task retry loop reads `result.errors[t.id]` for retry
+        // context; if undefined it cascade-falls through three nullish
+        // coalesces to the literal sentinel "retry failed", which the
+        // orchestrator then emits as
+        // `task <id> failed after 2 attempts: retry failed` — opaque
+        // diagnostic that hides the real cause (the audit violations).
+        //
+        // Empirical anchor: gotribe-member-profile feat-member-create +
+        // feat-member-edit 2026-05-19 — tester shipped 651 LoC + 746 LoC
+        // (89%/91% coverage, both above threshold), reported tasks
+        // completed, audit flagged anti-patterns, status flipped to
+        // failed silently, retry loop emitted "retry failed".
+        const auditSummary = translated.errors["_audit"];
         for (const t of args.tasks) {
           translated.taskStatus[t.id] = "failed";
+          if (!translated.errors[t.id] && auditSummary) {
+            translated.errors[t.id] = auditSummary;
+          }
         }
       }
     }
@@ -2140,6 +2164,9 @@ async function runLlmAgent(
  * doesn't exist, etc.) catches + returns 0 rather than blowing up the
  * dispatch result. Audit findings are noise-reducing; absence-of-audit is
  * not a fail-safe.
+ *
+ * The pure error-stamping logic lives in `stampAuditViolations` (bug-134)
+ * for unit-test isolation. injectAuditViolations is the I/O wrapper.
  */
 function injectAuditViolations(
   cwd: string,
@@ -2159,6 +2186,32 @@ function injectAuditViolations(
     void err;
     return 0;
   }
+  return stampAuditViolations(violations, errors);
+}
+
+/**
+ * Pure helper extracted from injectAuditViolations for unit-testability.
+ * Stamps the audit summary onto the dispatch's errors map. Returns the
+ * count of violations stamped.
+ *
+ * Contract (bug-134):
+ *   - If `violations` is empty, returns 0 without mutating errors.
+ *   - Otherwise:
+ *     - Every pre-existing key in errors gets the audit-hint appended.
+ *     - The canonical `_audit` sentinel is ALWAYS set (caller relies on
+ *       it to backfill per-task error entries when flipping taskStatus
+ *       to failed). Pre-bug-134 the sentinel was only set when `errors`
+ *       was empty pre-audit — the mixed case (some pre-existing keys
+ *       + new task IDs to flip) left the new IDs with undefined errors,
+ *       which cascade-fell to feature-graph's "retry failed" sentinel.
+ *
+ * @internal — exported for regression tests. Not part of the public
+ * invoke-agent contract.
+ */
+export function stampAuditViolations(
+  violations: AuditViolation[],
+  errors: Record<string, string>,
+): number {
   if (violations.length === 0) return 0;
   const summary =
     `tester-diff-audit (investigate-023 M-D) caught ${violations.length} ` +
@@ -2173,11 +2226,10 @@ function injectAuditViolations(
       ? `${existing}\n[audit] ${violations.length} violation(s) — see dispatch log`
       : summary;
   }
-  if (Object.keys(errors).length === 0) {
-    // No prior errors map entries (e.g. stall-timeout path before this
-    // helper populated tasks). Add a sentinel key so the summary surfaces.
-    errors["_audit"] = summary;
-  }
+  // bug-134 (2026-05-19): ALWAYS write the `_audit` sentinel — the caller
+  // (runLlmAgent's audit-flip path) reads it to backfill per-task error
+  // entries on tasks whose status it's about to flip to failed.
+  errors["_audit"] = summary;
   return violations.length;
 }
 

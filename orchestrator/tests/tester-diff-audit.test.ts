@@ -4,6 +4,7 @@ import {
   formatViolations,
   type AuditViolation,
 } from "../src/tester-diff-audit.js";
+import { stampAuditViolations } from "../src/invoke-agent.js";
 
 /**
  * Tests for orchestrator/src/tester-diff-audit.ts (investigate-023 M-D).
@@ -434,5 +435,76 @@ describe("tester-diff-audit — pattern 7 (bug-133): brief-scoped-out-enrichment
       ).violations.filter((v) => v.kind === "brief-scoped-out-enrichment")
         .length,
     ).toBe(1);
+  });
+});
+
+describe("stampAuditViolations — bug-134 audit summary propagation", () => {
+  // Reusable single-violation fixture. The audit-flip behavior is what's
+  // under test, not the violation-detector itself.
+  function violation(
+    kind: AuditViolation["kind"] = "seed-data-shape",
+  ): AuditViolation {
+    return {
+      kind,
+      file: "apps/web/e2e/flow-3.spec.ts",
+      line: 12,
+      snippet: 'const BOOK_ID = "1001";',
+      rationale: "numeric-string ID where production uses CUIDs",
+    };
+  }
+
+  it("returns 0 + does not mutate errors when violations is empty", () => {
+    const errors: Record<string, string> = { existing: "prior error" };
+    const count = stampAuditViolations([], errors);
+    expect(count).toBe(0);
+    expect(errors).toEqual({ existing: "prior error" });
+  });
+
+  it("sets the `_audit` sentinel when errors was empty pre-audit (tester reported all completed)", () => {
+    // bug-134 empirical case: tester ships commits + reports tasks completed.
+    // The audit fires; the per-task errors map is empty pre-audit because no
+    // tasks were reported failed.
+    const errors: Record<string, string> = {};
+    const count = stampAuditViolations([violation()], errors);
+    expect(count).toBe(1);
+    expect(errors._audit).toBeDefined();
+    expect(errors._audit).toContain("tester-diff-audit");
+    expect(errors._audit).toContain("blocking violation(s)");
+  });
+
+  it("ALSO sets `_audit` sentinel when errors had pre-existing keys (bug-134 mixed case)", () => {
+    // Pre-bug-134, the sentinel was only written when errors was empty.
+    // The mixed-case path (tester reports some tasks failed, some completed;
+    // audit then promotes the completed ones to failed) needs the sentinel
+    // so the caller can backfill per-task errors for the newly-flipped tasks.
+    const errors: Record<string, string> = {
+      "task-A": "tester reported this task failed",
+    };
+    const count = stampAuditViolations([violation()], errors);
+    expect(count).toBe(1);
+    expect(errors._audit).toBeDefined();
+    expect(errors._audit).toContain("tester-diff-audit");
+    // Pre-existing key got the audit-hint appended.
+    expect(errors["task-A"]).toContain("tester reported this task failed");
+    expect(errors["task-A"]).toContain("[audit] 1 violation(s)");
+  });
+
+  it("stamps the audit summary onto an empty pre-existing key (back-compat)", () => {
+    // An existing key with an empty string value gets the full summary
+    // (the "" falsy branch in the for-loop).
+    const errors: Record<string, string> = { "task-A": "" };
+    stampAuditViolations([violation()], errors);
+    expect(errors["task-A"]).toContain("tester-diff-audit");
+    expect(errors["task-A"]).toContain("blocking violation(s)");
+  });
+
+  it("counts violations correctly when multiple fire", () => {
+    const errors: Record<string, string> = {};
+    const count = stampAuditViolations(
+      [violation("seed-data-shape"), violation("type-coercion-fixture")],
+      errors,
+    );
+    expect(count).toBe(2);
+    expect(errors._audit).toContain("caught 2");
   });
 });
