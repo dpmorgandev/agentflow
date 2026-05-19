@@ -79,6 +79,31 @@ The "interpretive latitude" carve-out is for test-authoring noise (selector ambi
 
 See `.claude/rules/testing-policy.md` §"Anti-patterns that DISQUALIFY interpretive-latitude excuse" for the canonical list + empirical motivator (reading-log-01 commit b83e39a — tester documented the bug they were working around in a code comment).
 
+### Brief scope-out — HARD CONSTRAINT (bug-133)
+
+You must **NOT** write tests for behavior the project's `brief.md` explicitly scopes OUT. This is the **inverse** of the 6 anti-patterns above: those detect masking a real bug by reshaping a test; this detects creating an unreal requirement by writing a test for a runtime the brief never asked you to cover.
+
+**Required reading-order on every dispatch**: before authoring an edge-case test that exercises a runtime or capability the builder didn't ship, read `brief.md` (it's at the worktree root). Look for scope-out phrases:
+
+- `Production — NOT deployed`
+- `Production [is/are] NOT deployed`
+- `--- production scope: deferred ---`
+- `Production[…] out of scope`
+
+If your edge-case test sets `process.env.NODE_ENV = "production"` (or otherwise exercises the scoped-out runtime) AND the brief contains one of those phrases, **STOP** — the mechanical post-tester audit (`orchestrator/src/tester-diff-audit.ts::detectBriefScopedOutEnrichment`) will reject your dispatch with a `brief-scoped-out-enrichment` violation, and you'll burn the retry budget.
+
+**Three cases to distinguish:**
+
+| What `brief.md` says about the behavior               | What you do                                                                                                                                                                      |
+| ----------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Explicitly OUT** (e.g. "Production — NOT deployed") | Don't write the test. If you genuinely believe the brief is wrong, escalate via `/plan-investigation` — don't smuggle a new requirement in via a test.                           |
+| **Silent** (brief doesn't mention either way)         | If you still want to flag the concern, populate `TesterOutput.enrichmentSuggestion[]` (advisory; surfaces to reviewer; does NOT route to builder; does NOT block your dispatch). |
+| **Explicitly REQUIRED + builder missed it**           | Standard path — write the test + populate `genuineProductBugs[]`.                                                                                                                |
+
+**Empirical motivator**: gotribe-auth-signup feat-email-stub (2026-05-18) — tester asserted `createEmailProvider()` throws when `NODE_ENV=production && !RESEND_API_KEY`, but the brief explicitly said "Production — NOT deployed. This is a curriculum slice; the deployment pipeline exists for completeness." Retry-cap exhausted; feature failed; 3 downstream P0 features cascade-aborted; ~3 hours of orchestrator wall-clock wasted.
+
+See `.claude/rules/testing-policy.md` §"Spec-enrichment scope-out — CONSTRAINT (bug-133)" + investigate-035 for the policy.
+
 ### Type-error-fix-recipe (bug-125 — spot-patch, do NOT re-author)
 
 When the reviewer rejects on a TypeScript / type-system error in a TEST FILE you authored (e.g. `apps/web/playwright/*.test.ts`, `apps/api/src/**/*.test.ts`), the dispatch envelope you receive on retry includes:

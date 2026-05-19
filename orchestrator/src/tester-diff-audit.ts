@@ -32,7 +32,14 @@ export type AnitPatternKind =
   | "assertion-loosening"
   | "removed-assertions"
   | "long-sleep"
-  | "type-coercion-fixture";
+  | "type-coercion-fixture"
+  // bug-133 (2026-05-19): tester wrote a test asserting behavior the brief
+  // explicitly scoped out. Inverse of the 6 above (which detect masking a
+  // real bug); this detects creating an unreal requirement. Empirical case:
+  // gotribe-auth-signup feat-email-stub — tester asserted
+  // createEmailProvider() throws when NODE_ENV=production && !RESEND_API_KEY,
+  // but brief.md:131 says "Production — NOT deployed". See investigate-035.
+  | "brief-scoped-out-enrichment";
 
 export interface AuditViolation {
   /** Which of the 6 anti-patterns matched. */
@@ -54,6 +61,16 @@ export interface AuditTesterDiffOptions {
   baseRef: string;
   /** True when the tester's return JSON populated genuineProductBugs[]. When true, suspicious patterns are warnings (the tester acknowledged the bug); when false, they're blocking. */
   genuineProductBugsFlagged?: boolean;
+  /**
+   * bug-133 (2026-05-19): raw text of the project's `brief.md`. When set,
+   * the brief-scoped-out-enrichment detector cross-references the brief's
+   * scope-out phrases against the tester's diff. When unset (or empty),
+   * that detector is a no-op (back-compat: no false positives in tests
+   * that don't supply a brief). Caller resolves the brief from the
+   * worktree (the worktree carries brief.md per-commit) and passes the
+   * text in here so the audit stays pure / cache-friendly.
+   */
+  briefContent?: string;
   /** Override exec for tests. Default delegates to node:child_process.execSync. */
   execGitDiff?: (worktreePath: string, baseRef: string) => string;
 }
@@ -403,6 +420,72 @@ function detectTypeCoercionFixture(lines: DiffLine[]): AuditViolation[] {
   return out;
 }
 
+/**
+ * Pattern 7 (bug-133) — brief-scoped-out enrichment.
+ * Detects added test lines that exercise a runtime/capability the project's
+ * `brief.md` explicitly scoped out. v1 heuristic: brief contains one of the
+ * scope-out marker phrases AND the diff sets `process.env.NODE_ENV =
+ * "production"` (or analogous coverage of the scoped-out runtime).
+ *
+ * Empirical case: gotribe-auth-signup feat-email-stub. brief.md:131 said
+ * "Production — NOT deployed"; the tester wrote 2 tests asserting
+ * createEmailProvider() throws when NODE_ENV=production && !RESEND_API_KEY.
+ * Builder refused to add the unspecified guard; retry-cap exhausted; feature
+ * failed; 3 downstream P0 features cascade-aborted.
+ *
+ * Scope: v1 covers ONLY the production-runtime class (the empirically
+ * observed shape). Future scope-out classes (mobile-only / web-only,
+ * deferred-capability) extend the BRIEF_SCOPE_OUT_PATTERNS + DIFF_SCOPE_PATTERNS
+ * tables.
+ */
+const BRIEF_SCOPE_OUT_PATTERNS: ReadonlyArray<RegExp> = [
+  /Production\s*[—-]+\s*NOT deployed/i,
+  /Production[^.\n]*NOT\s+deployed/i,
+  /---\s*production\s+scope:\s*deferred\s*---/i,
+  /Production[^.\n]*out of scope/i,
+];
+
+const DIFF_PRODUCTION_SCOPE_PATTERNS: ReadonlyArray<RegExp> = [
+  /process\.env\.NODE_ENV\s*=\s*["']production["']/,
+  /process\.env\[["']NODE_ENV["']\]\s*=\s*["']production["']/,
+];
+
+function detectBriefScopedOutEnrichment(
+  lines: DiffLine[],
+  briefContent: string | undefined,
+): AuditViolation[] {
+  if (!briefContent || briefContent.length === 0) return [];
+  const briefMatchesProductionScopeOut = BRIEF_SCOPE_OUT_PATTERNS.some((re) =>
+    re.test(briefContent),
+  );
+  if (!briefMatchesProductionScopeOut) return [];
+
+  const out: AuditViolation[] = [];
+  for (const l of lines) {
+    if (!l.added) continue;
+    const matched = DIFF_PRODUCTION_SCOPE_PATTERNS.some((re) =>
+      re.test(l.content),
+    );
+    if (!matched) continue;
+    out.push({
+      kind: "brief-scoped-out-enrichment",
+      file: l.file,
+      line: l.line,
+      snippet: snippet(l.content),
+      rationale:
+        "Test exercises the 'production' runtime, but the project's brief.md " +
+        "explicitly scopes production OUT ('Production — NOT deployed' or equivalent). " +
+        "Writing tests for a scoped-out runtime burns the retry budget when the builder " +
+        "refuses to add unspecified guards. If you believe the defensive behavior is worth " +
+        "flagging, populate the new TesterOutput.enrichmentSuggestion[] advisory field " +
+        "instead — it surfaces to the reviewer without blocking the build. " +
+        "If you believe the brief is wrong, escalate to /plan-investigation. " +
+        "See investigate-035 + bug-133.",
+    });
+  }
+  return out;
+}
+
 export function auditTesterDiff(
   opts: AuditTesterDiffOptions,
 ): AuditTesterDiffResult {
@@ -417,6 +500,7 @@ export function auditTesterDiff(
     ...detectRemovedAssertions(lines),
     ...detectLongSleep(lines),
     ...detectTypeCoercionFixture(lines),
+    ...detectBriefScopedOutEnrichment(lines, opts.briefContent),
   ];
 
   const isFlagged = opts.genuineProductBugsFlagged === true;
