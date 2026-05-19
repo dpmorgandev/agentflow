@@ -33,9 +33,11 @@ import type {
 import {
   BuilderOutput,
   BuilderOutputJsonSchema,
+  GenuineProductBug as GenuineProductBugSchema,
   GitAgentOutput as GitAgentOutputSchema,
   ReviewerOutput as ReviewerOutputSchema,
 } from "@repo/orchestrator-contracts";
+import type { GenuineProductBug as GenuineProductBugType } from "@repo/orchestrator-contracts";
 import { buildAgentMcpServersOption } from "./agent-mcp-config.js";
 import { resolveAuthOptions } from "./auth-provider.js";
 import type { BudgetTracker } from "./budget-tracker.js";
@@ -1739,8 +1741,14 @@ async function runLlmAgent(
   // tester acknowledged the product bug. Otherwise violations are blocking
   // and mark every task failed so the dispatch routes back to the builder
   // OR forces the tester to acknowledge.
+  // bug-121: surface the structured `genuineProductBugs[]` array (not just
+  // a boolean) when the agent is the tester so feature-graph's per-task
+  // retry block can route bug-bearing failures back to the originating
+  // builder rather than burn tester retries.
+  let genuineProductBugs: GenuineProductBugType[] | undefined;
   if (agent === "tester") {
-    const flagged = hasGenuineProductBugsFlagged(extracted.parsed);
+    genuineProductBugs = parseGenuineProductBugs(extracted.parsed);
+    const flagged = (genuineProductBugs?.length ?? 0) > 0;
     const audited = injectAuditViolations(
       args.cwd,
       "HEAD~5",
@@ -1760,6 +1768,9 @@ async function runLlmAgent(
     errors: translated.errors,
     costUsd: result.total_cost_usd,
     ...(reviewerOutput !== undefined ? { reviewerOutput } : {}),
+    ...(genuineProductBugs && genuineProductBugs.length > 0
+      ? { genuineProductBugs }
+      : {}),
     ...(isBuildAgent(agent) ? { lastWritingAgent: agent } : {}),
   };
 }
@@ -1817,15 +1828,28 @@ function injectAuditViolations(
 }
 
 /**
- * Read the tester's outcome JSON for a populated `genuineProductBugs[]`
- * field. Best-effort — falls through to `false` on any shape mismatch
- * since the audit's policy is to BLOCK when uncertain.
+ * bug-121: parse + validate the tester's `genuineProductBugs[]` array.
+ * Returns the typed array on success, undefined on any shape mismatch.
+ *
+ * Feature-graph's per-task retry block (line ~1450) reads the typed
+ * array to route each bug back to its originating builder (per
+ * `bug.builderAgent` + `bug.taskId`). When the array is absent or
+ * malformed, the routing falls through to the legacy "re-dispatch the
+ * tester" path — same behavior as before bug-121.
  */
-function hasGenuineProductBugsFlagged(parsed: unknown): boolean {
-  if (typeof parsed !== "object" || parsed === null) return false;
+function parseGenuineProductBugs(
+  parsed: unknown,
+): GenuineProductBugType[] | undefined {
+  if (typeof parsed !== "object" || parsed === null) return undefined;
   const obj = parsed as Record<string, unknown>;
-  const bugs = obj.genuineProductBugs;
-  return Array.isArray(bugs) && bugs.length > 0;
+  const raw = obj.genuineProductBugs;
+  if (!Array.isArray(raw)) return undefined;
+  const validated: GenuineProductBugType[] = [];
+  for (const candidate of raw) {
+    const result = GenuineProductBugSchema.safeParse(candidate);
+    if (result.success) validated.push(result.data);
+  }
+  return validated.length > 0 ? validated : undefined;
 }
 
 /**

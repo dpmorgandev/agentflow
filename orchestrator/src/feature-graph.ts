@@ -4,6 +4,7 @@ import type {
   Feature,
   FeatureGraphProgress,
   GateResolution,
+  GenuineProductBug as GenuineProductBugType,
   GitAgentOutput,
   InFlightFeature,
   ParityDivergence,
@@ -164,6 +165,16 @@ export interface InvokeAgentResult {
   reviewerOutput?: ReviewerOutputType;
   /** Cost recorded for this invocation — summed into Mode B totals. */
   costUsd: number;
+  /**
+   * bug-121 (2026-05-18) — Tester's full GenuineProductBug[] when agent ===
+   * "tester" AND the agent's JSON outcome carried a populated array. Each
+   * entry pinpoints the BUILDER task that authored the buggy production
+   * code. Used by feature-graph's per-task retry block to route the failure
+   * back to the originating builder rather than burn tester retries on a
+   * spec-correct edge test. Empty / undefined for non-tester agents or
+   * when the tester's edge tests passed (no product bugs flagged).
+   */
+  genuineProductBugs?: GenuineProductBugType[];
   /**
    * bug-010: when set, this invocation was a graceful skip (agent was in
    * agent_sequence but not shipped/configured). Tasks return as completed
@@ -1440,6 +1451,161 @@ export async function runFeature(
       // Routing resolved → reviewer is now "approved". Skip the per-task
       // retry loop below (it would re-dispatch the reviewer needlessly).
       continue;
+    }
+
+    // bug-121: when the tester returned with a populated `genuineProductBugs[]`,
+    // route each bug back to its originating BUILDER instead of re-dispatching
+    // the tester. The tester's edge tests are spec-correct; the failure is in
+    // the production code the builder authored. Re-dispatching the tester
+    // burns its 3-retry budget on tests that will keep failing until the
+    // builder fixes the underlying bug. Per `.claude/rules/testing-policy.md`
+    // §Retry ladder: "Tester flags a genuine product bug → task marked failed;
+    // orchestrator re-invokes builder with tester's failing test as context
+    // (per-task retry, max 3)".
+    //
+    // Empirical motivator: gotribe-tribe-wizard 2026-05-17 — feat-test-seed-
+    // routes + feat-wizard-screens both cascade-failed because this routing
+    // was missing. Pre-bug-121 the orchestrator silently re-dispatched the
+    // tester 3× per bug and gave up.
+    if (
+      agentName === "tester" &&
+      result.genuineProductBugs &&
+      result.genuineProductBugs.length > 0
+    ) {
+      // Group bugs by originating builder task to dispatch each bundle once.
+      const bugsByTaskId = new Map<string, GenuineProductBugType[]>();
+      for (const bug of result.genuineProductBugs) {
+        const list = bugsByTaskId.get(bug.taskId) ?? [];
+        list.push(bug);
+        bugsByTaskId.set(bug.taskId, list);
+      }
+
+      let routingFailed = false;
+      for (const [originatingTaskId, bugs] of bugsByTaskId) {
+        const originatingTask = feature.tasks.find(
+          (ft) => ft.id === originatingTaskId,
+        );
+        if (!originatingTask) {
+          // Tester referenced a task ID that doesn't exist in this feature.
+          // Skip + log; fall through to the legacy tester-retry path for the
+          // remaining failed tester tasks.
+          commitWarnings.push(
+            `bug-121-routing: tester flagged genuineProductBug ` +
+              `taskId='${originatingTaskId}' but no such task in feature ` +
+              `${feature.id} — skipping builder re-dispatch for this bug`,
+          );
+          continue;
+        }
+        const builderCounterKey = `${feature.id}/${originatingTask.id}`;
+        if (ctx.retryCounters.isExhausted("task-retry", builderCounterKey)) {
+          // Builder already exhausted its own retry budget on prior bugs.
+          // Don't burn more dispatches; mark this bug-class as unresolved
+          // and let the tester-retry-after-bug-redispatches phase catch up
+          // (or the feature fails properly via the legacy code below).
+          commitWarnings.push(
+            `bug-121-routing: builder ${originatingTask.agent} for task ` +
+              `${originatingTaskId} has exhausted its retry budget; ` +
+              `${bugs.length} genuineProductBug(s) remain unresolved`,
+          );
+          continue;
+        }
+        const counterValue = ctx.retryCounters.increment(
+          "task-retry",
+          builderCounterKey,
+        );
+        saveState(
+          ctx.projectRoot,
+          ctx.pipelineRunId,
+          ctx.retryCounters,
+          ctx.budget,
+        );
+        if (counterValue > TASK_RETRY_CAP) {
+          routingFailed = true;
+          continue;
+        }
+
+        attempts += 1;
+        const retryMessage = bugs
+          .map(
+            (b, i) =>
+              `(${i + 1}) ${b.testFile}::${b.testName} — ${b.failureMessage}` +
+              (b.likelyCause ? `\n    likely cause: ${b.likelyCause}` : ""),
+          )
+          .join("\n");
+        const retryResult = await ctx.invokeAgent({
+          agent: originatingTask.agent,
+          cwd: worktreeCwd,
+          featureContext,
+          tasks: [originatingTask],
+          retryContext: {
+            taskId: originatingTask.id,
+            errorMessage:
+              `Tester flagged ${bugs.length} genuineProductBug(s) against ` +
+              `your prior implementation. Re-dispatch via bug-121 routing:\n` +
+              retryMessage,
+          },
+        });
+        totalCostUsd += retryResult.costUsd;
+        lastWritingAgent =
+          retryResult.lastWritingAgent ?? originatingTask.agent;
+        if (retryResult.taskStatus[originatingTask.id] !== "completed") {
+          taskOutcomes[originatingTask.id] = "failed";
+          result.errors[originatingTask.id] =
+            retryResult.errors[originatingTask.id] ??
+            `bug-121 builder re-dispatch failed: ${bugs.length} bug(s) unresolved`;
+          routingFailed = true;
+        } else {
+          taskOutcomes[originatingTask.id] = "completed";
+        }
+      }
+
+      if (!routingFailed) {
+        // All builder re-dispatches reported completed. Re-run the tester
+        // ONCE to verify the bugs are gone. Per bug-121 §Fix Approach step 2:
+        // "After all bug-redispatches, re-run the tester ONCE to verify
+        //  (don't loop here — caller will if needed)."
+        attempts += 1;
+        const testerRecheck = await ctx.invokeAgent({
+          agent: "tester",
+          cwd: worktreeCwd,
+          featureContext,
+          tasks: agentTasks,
+          retryContext: {
+            taskId: agentTasks[0]?.id ?? feature.id,
+            errorMessage:
+              `bug-121 re-verify: builder re-dispatches reported completed; ` +
+              `re-running tester to confirm ` +
+              `${result.genuineProductBugs.length} bug(s) are now fixed.`,
+          },
+        });
+        totalCostUsd += testerRecheck.costUsd;
+        lastWritingAgent = testerRecheck.lastWritingAgent ?? lastWritingAgent;
+        // Fold the recheck's per-task outcomes into the loop's state so the
+        // legacy per-task retry below sees the correct status.
+        for (const t of agentTasks) {
+          if (testerRecheck.taskStatus[t.id] === "completed") {
+            taskOutcomes[t.id] = "completed";
+            result.taskStatus[t.id] = "completed";
+          } else {
+            // Tester still failing — fall through to legacy retry path with
+            // the recheck's error message.
+            result.errors[t.id] =
+              testerRecheck.errors[t.id] ??
+              result.errors[t.id] ??
+              "tester recheck failed";
+          }
+        }
+        // If every task is now completed, skip the legacy per-task retry
+        // for the tester (it would re-dispatch a passing agent).
+        const allTesterTasksDone = agentTasks.every(
+          (t) => taskOutcomes[t.id] === "completed",
+        );
+        if (allTesterTasksDone) continue;
+      }
+      // Routing failed OR tester recheck still shows failures — fall through
+      // to the legacy per-task retry loop below. It'll burn the tester's
+      // remaining retry budget but at least propagates the failure normally
+      // when the bug-121 routing couldn't fully resolve it.
     }
 
     // Per-task retry

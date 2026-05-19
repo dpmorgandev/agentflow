@@ -375,6 +375,17 @@ The orchestrator's verifier-time auto-boot (`orchestrator/src/dev-server.ts spaw
 - **Zod parse vs safeParse.** Routes that use `fastify-type-provider-zod` get inferred types automatically; manual `Schema.parse(req.body)` throws on validation failure → caught by global error handler → 422. Use `safeParse` only when you want to handle the failure without throwing (rare).
 - **Env validation at boot.** `plugins/env.ts` parses `process.env` through a Zod schema; if `DATABASE_URL` or `JWT_SECRET` is missing, the app refuses to start. Never `process.env.X!` with the non-null assertion outside that boundary.
 - **Webhook raw body.** Stripe / Twilio webhook signature verification requires the unmodified request body. Fastify's default JSON parser consumes it — register `@fastify/raw-body` on just the webhook routes (per-route content type config).
+- **`@repo/api-client` reading `process.env` requires `@types/node` (bug-120).** When the project ships a typed `@repo/api-client` wrapper that reads `NEXT_PUBLIC_*` env vars (or any `process.env` reference), the package MUST include `@types/node` in `devDependencies`. Without it, typecheck fails with TS2580 on the first `process` reference. The api-client is browser-context at runtime (Next.js inlines `NEXT_PUBLIC_*` at build time) but its source consumes a Node-ambient binding for type-resolution purposes — there is no narrower type-package that exposes just `process.env`. Add to `packages/api-client/package.json`:
+
+  ```json
+  {
+    "devDependencies": {
+      "@types/node": "^22.0.0"
+    }
+  }
+  ```
+
+  Empirical motivator: `gotribe-tribe-wizard` 2026-05-17 — feat-bootstrap reviewer blocker 1 of 3 (TS2580 on `process.env.NEXT_PUBLIC_API_BASE` in `packages/api-client/src/client.ts:5`).
 
 ## Review
 

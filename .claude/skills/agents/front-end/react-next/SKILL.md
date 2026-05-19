@@ -690,6 +690,18 @@ Builder self-verify gate: `pnpm --filter @repo/web lint && pnpm --filter @repo/w
 - **Workspace transpilation.** `next.config.ts` must include `transpilePackages: ["@repo/ui-kit", "@repo/types", "@repo/api-client", "@repo/utils"]` — without it Next won't transform TypeScript from monorepo packages.
 - **Webpack `resolve.extensionAlias` for NodeNext `.js` imports** (feat-075). Workspace packages use NodeNext-style `.js` extensions on `.ts` import paths (e.g. `export * from "./message.js"` inside `packages/types/src/index.ts`) because apps/api consumes them via Node ESM, which requires the explicit extension. Next.js's webpack does NOT auto-rewrite `.js` → `.ts` and fails the production build with "Module not found: Can't resolve './message.js'". The fix is a one-time `next.config.ts` webpack hook adding `resolve.extensionAlias: { ".js": [".ts", ".tsx", ".js"], ".mjs": [".mts", ".mjs"], ".cjs": [".cts", ".cjs"] }`. Vitest tolerates `.js` extensions via esbuild so unit tests pass without this fix — only the webpack production build needs it. **Empirical motivator**: gotribe-tribe-chat 2026-05-18 — every multi-tier project hits this without the canonical scaffold. See the canonical `next.config.ts` template below for the exact shape.
 - **Env vars in client bundle.** Only `NEXT_PUBLIC_*` prefixed vars are exposed to client components. Sensitive keys (`STRIPE_SECRET_KEY`, `DATABASE_URL`) must stay server-only — accessing them from a client component leaks at build time.
+- **`@repo/api-client` reading `process.env` requires `@types/node` (bug-120).** When the project ships a typed `@repo/api-client` wrapper that reads `NEXT_PUBLIC_API_BASE` (or any `process.env.*` reference), the api-client package MUST declare `@types/node` in its `devDependencies`. The api-client runs in the browser at runtime (Next inlines `NEXT_PUBLIC_*` at build time), but the type-resolution boundary is Node-ambient — typecheck fails with `TS2580: Cannot find name 'process'` without the dep. The fix lives in `packages/api-client/package.json`, NOT in `apps/web/`:
+
+  ```json
+  {
+    "devDependencies": {
+      "@types/node": "^22.0.0"
+    }
+  }
+  ```
+
+  Empirical motivator: `gotribe-tribe-wizard` 2026-05-17 — feat-bootstrap reviewer blocker 1 of 3. The typecheck error references `packages/api-client/src/client.ts:5` (`process.env.NEXT_PUBLIC_API_BASE`); without `@types/node`, the workspace's recursive typecheck fails on every `pnpm install` of a fresh project that ships an api-client wrapper.
+
 - **`loading.tsx` suspense boundaries.** A `loading.tsx` file doesn't wrap a single page — it wraps the entire route segment. If you want finer-grained loading UI, use `<Suspense>` manually.
 - **Cookie access in server components.** Use `cookies()` from `next/headers` (async in Next 15). Do NOT reach for `document.cookie` in a server component — it doesn't exist.
 - **Middleware runtime.** Runs on the Edge runtime by default — no Node APIs, no Prisma client. If you need DB access in middleware, switch to Node runtime explicitly (`export const config = { runtime: 'nodejs' }` — Next 15+).

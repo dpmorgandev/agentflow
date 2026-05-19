@@ -249,6 +249,10 @@ Algorithm, per feature:
 
    When in doubt, list MORE globs. False positives (over-serializing) cost ~5min of wall-clock per feature; false negatives (under-serializing) cost $5+ per merge conflict.
 
+   **Per-package tsconfig completeness invariant (bug-119).** Every `packages/<name>/` workspace member that the feature touches — whether mentioned in `task.summary`, referenced via `@repo/<name>` in any task's summary/notes, or implied by a glob entry under `packages/<name>/` — MUST have BOTH `packages/<name>/tsconfig.json` AND `packages/<name>/package.json` explicitly listed in `affects_files[]`. Skipping the tsconfig is the silent-failure path: the builder authors `packages/<name>/src/*.ts` (per workspace skeleton expectations), `pnpm -r typecheck` walks the package, finds no tsconfig, falls back to the root config (which lacks `jsx: "react-jsx"`), and emits TS17004 cascade against every `.tsx` reachable through the workspace. Empirical motivator: `gotribe-tribe-wizard` 2026-05-17 — feat-bootstrap reviewer blocker 2 of 3 (`packages/utils/tsconfig.json` absent → TS17004 cascade across every webapp screen).
+
+   Authoring procedure: after drafting `affects_files[]`, walk every distinct `packages/<name>/` prefix in the list. For each, assert BOTH `packages/<name>/tsconfig.json` and `packages/<name>/package.json` are present as literal entries. If absent, ADD them — do not rely on builders to infer. The same rule applies to packages mentioned via `@repo/<name>` in task summaries even when no glob explicitly names a path under that package.
+
 2. **Detect overlap pairs (bug-124 enforcement — three-tier check).** After all features have `affects_files[]`, compute pairwise overlap using ALL THREE of these rules. Two features overlap if ANY rule fires:
    - **Tier 1 — literal-equal.** If any entry in feature A's `affects_files[]` is byte-identical to any entry in feature B's, they overlap. **This rule MUST be checked first and on its own — do not require either side to contain a `*` glob to trigger.** Empirical motivator (bug-124, gotribe-event-calendar 2026-05-17): `feat-tribes-route` + `feat-test-seed-routes` both listed `apps/api/src/server.ts` literally; an overlap-detection that required at least one `*` to expand against would silently miss this, dispatch both in parallel, and hit `CONFLICT (add/add)` at close-feature — costing ~$15.76 of aborted work + cascading 3 dependent features into failure.
    - **Tier 2 — glob ⇄ glob.** If a glob in feature A and a glob in feature B share any path that BOTH would minimatch (e.g. A=`apps/web/src/**` and B=`apps/web/src/components/**` — A's `**` matches everything under B's path, so they overlap on anything B touches).
@@ -408,6 +412,7 @@ Where `<screen-id>` is `task.screens[0]` (the primary screen this task renders).
 2. Cross-field invariants (1-4 above) all hold.
 3. No zero-task features.
 4. Every feature's worktree + branch name follows the `feat-{slug}` / `feat/{slug}` convention.
+5. **Per-package tsconfig completeness (bug-119).** For each feature, grep `affects_files[]` for every distinct `packages/<name>/` prefix. Assert both `packages/<name>/tsconfig.json` and `packages/<name>/package.json` appear as literal entries. If a prefix appears (via any glob OR via `@repo/<name>` in task summaries) without both companions, abort with `affects-files-missing-package-tsconfig: feat-X claims packages/<name>/ but doesn't list tsconfig.json` — fix step 4b authoring + retry. This invariant is load-bearing: missing per-package tsconfig.json silently triggers the workspace-recursive-typecheck-jsx-cascade failure (TS17004 across every `.tsx` reachable) that motivated bug-119.
 
 ### 7. Emit PmTasksOutput JSON
 

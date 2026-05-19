@@ -38,17 +38,18 @@ Orchestrator (035) controls invocation. Architect does NOT fire inside the desig
 
 ## Outputs
 
-| Path                                  | Purpose                                                                       |
-| ------------------------------------- | ----------------------------------------------------------------------------- |
-| `.claude/architecture.yaml`           | Full architecture-as-code spec; validates against the schema                  |
-| `.env.example`                        | Vendor credential placeholders grouped by required-now / later / optional     |
-| `docs/credentials-checklist.md`       | Human-readable vendor-signup table with "☐" status column                     |
-| `docs/deployment-checklist.md`        | Self-hosted services operational notes + config-template pointers             |
-| `docs/config/{service}.toml.template` | Per self-hosted integration (may be `.yaml` or `.json` depending on service)  |
-| `docs/credentials-diff.md`            | Re-runs only — kept / new / changed / removed groups vs prior file            |
-| `docker-compose.yml`                  | Local dev composition — backend + database + optional Redis per integrations  |
-| `.github/workflows/ci.yml`            | CI pipeline per `architecture.yaml.meta.ciProvider` (default: github-actions) |
-| `.mcp.json` (extended via task 041)   | Build-stage MCP servers (usually no-op)                                       |
+| Path                                  | Purpose                                                                                    |
+| ------------------------------------- | ------------------------------------------------------------------------------------------ |
+| `.claude/architecture.yaml`           | Full architecture-as-code spec; validates against the schema                               |
+| `.env.example`                        | Vendor credential placeholders grouped by required-now / later / optional                  |
+| `docs/credentials-checklist.md`       | Human-readable vendor-signup table with "☐" status column                                  |
+| `docs/deployment-checklist.md`        | Self-hosted services operational notes + config-template pointers                          |
+| `docs/config/{service}.toml.template` | Per self-hosted integration (may be `.yaml` or `.json` depending on service)               |
+| `docs/credentials-diff.md`            | Re-runs only — kept / new / changed / removed groups vs prior file                         |
+| `docker-compose.yml`                  | Local dev composition — backend + database + optional Redis per integrations               |
+| `apps/api/Dockerfile`                 | Per-stack Dockerfile (bug-118; copied from `.claude/templates/Dockerfile-{slug}.template`) |
+| `.github/workflows/ci.yml`            | CI pipeline per `architecture.yaml.meta.ciProvider` (default: github-actions)              |
+| `.mcp.json` (extended via task 041)   | Build-stage MCP servers (usually no-op)                                                    |
 
 ## Steps
 
@@ -385,9 +386,40 @@ Each self-hosted integration gets one template file. Name the file after the ven
 
 For postgres specifically, emit a minimal config template with `port`, `data_directory`, `shared_preload_libraries`, and `max_connections` placeholders.
 
-### 11. Emit docker-compose.yml (must-have infrastructure minimum)
+### 11. Emit docker-compose.yml + apps/api/Dockerfile (must-have infrastructure minimum)
 
-Shape:
+**Two artefacts ship together.** The compose file references `dockerfile: Dockerfile`; the referenced file MUST exist at the same relative path or `docker-compose up api` fails with `failed to read dockerfile`. Both are emitted in lockstep per bug-118.
+
+**11a — Emit `apps/api/Dockerfile` from the per-stack factory template.**
+
+Same per-stack-template selection pattern as step 7c's `scripts/dev.mjs`. Lookup:
+
+| `architecture.yaml.tooling.stack.backend_framework` | Template                                               |
+| --------------------------------------------------- | ------------------------------------------------------ |
+| `node-fastify`                                      | `.claude/templates/Dockerfile-node-fastify.template`   |
+| `node-trpc-nest`                                    | `.claude/templates/Dockerfile-node-trpc-nest.template` |
+| `node-express`                                      | `.claude/templates/Dockerfile-node-express.template`   |
+| `python-fastapi`                                    | `.claude/templates/Dockerfile-python-fastapi.template` |
+
+Resolution algorithm (identical to §7c):
+
+```
+slug      = architecture.yaml.tooling.stack.backend_framework
+template  = .claude/templates/Dockerfile-{slug}.template
+
+if !exists(template):
+    HARD-FAIL with "no canonical Dockerfile template for backend_framework=<slug>;
+                    add it under .claude/templates/ before re-running architect"
+    (do NOT silently fall back — better to fail fast than ship a non-booting project)
+
+cp $template <projectDir>/apps/api/Dockerfile
+```
+
+Skip step 11a entirely when `tooling.stack.backend_framework` is `null` (frontend-only project). The matching compose-file emission also skips the `api` service in that case (see 11b).
+
+**Empirical motivator**: `gotribe-tribe-wizard` 2026-05-17 — every prior shipped project's compose file referenced `apps/api/Dockerfile` that was never authored; the reviewer's "api boots on 3001" check stayed silent because no sibling project exercised `docker-compose up api`. The hole opened the first time a reviewer interpreted the boot check literally + tried `compose up`.
+
+**11b — Emit `docker-compose.yml`.** Shape:
 
 ```yaml
 version: "3.8"
@@ -395,8 +427,8 @@ version: "3.8"
 services:
   api:
     build:
-      context: ./apps/api
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: apps/api/Dockerfile
     environment:
       DATABASE_URL: "postgres://postgres:postgres@db:5432/app"
       # other env vars referenced from .env via `env_file` below
@@ -406,9 +438,17 @@ services:
       db:
         condition: service_healthy
     ports:
-      - "4000:4000"
+      - "<BACKEND_PORT>:<BACKEND_PORT>"
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:4000/health"]
+      test:
+        [
+          "CMD",
+          "wget",
+          "--quiet",
+          "--tries=1",
+          "--spider",
+          "http://localhost:<BACKEND_PORT>/health",
+        ]
       interval: 10s
       timeout: 3s
       retries: 5
@@ -443,7 +483,22 @@ volumes:
   db-data:
 ```
 
-Skip the entire `docker-compose.yml` emission when `tooling.stack.backend_framework` is `null` AND `tooling.stack.database` is `null` (frontend-only static-site project). Record the skip in warnings.
+**Per-stack `<BACKEND_PORT>` substitution** (substitute the literal value per `backend_framework` slug BEFORE writing the file):
+
+| `backend_framework` | `<BACKEND_PORT>` |
+| ------------------- | ---------------- |
+| `node-fastify`      | `3001`           |
+| `node-trpc-nest`    | `3001`           |
+| `node-express`      | `3001`           |
+| `python-fastapi`    | `8000`           |
+
+The same value MUST match the per-stack Dockerfile's `EXPOSE` line + the value the architect writes into `apps/api/.env.example` `PORT=<BACKEND_PORT>` per step 7b. Three places, one number.
+
+**Skip clauses** (record each as a warning):
+
+- **Skip 11a (Dockerfile emission)** when `tooling.stack.backend_framework` is `null`.
+- **Skip 11b's `api` service block** when `tooling.stack.backend_framework` is `null`. The `db` service still emits if `tooling.stack.database` is non-null.
+- **Skip 11b entirely (whole compose.yml)** when BOTH `tooling.stack.backend_framework` AND `tooling.stack.database` are `null` (frontend-only static-site project).
 
 ### 12. Emit .github/workflows/ci.yml (or equivalent)
 
@@ -558,6 +613,7 @@ Execute each check:
 7. Every non-null `tooling.stack` slot has a matching `.claude/skills/agents/{tier}/{slug}/SKILL.md` OR appears in `stackRationale[].reason` as "draft stack"
 8. `tooling.icon_library` exactly equals `docs/selected-style.json.iconLibrary`
 9. `docker-compose.yml` exists when any `apps.*.framework` is non-null
+   9b. **`apps/api/Dockerfile` exists when `tooling.stack.backend_framework` is non-null (bug-118).** AND its content matches `.claude/templates/Dockerfile-{slug}.template` byte-for-byte (the architect copies the template verbatim — no per-project edits). AND `docker-compose.yml`'s `services.api.build.dockerfile` value resolves to a file present on disk at the same relative path the field declares (default: `apps/api/Dockerfile`). Failure mode without this check (empirically observed gotribe-tribe-wizard 2026-05-17): compose.yml ships referencing `dockerfile: Dockerfile` but no Dockerfile is authored; `docker-compose up api` fails with `failed to read dockerfile`; reviewer's "api boots on 3001" check blocks the feature.
 10. `.github/workflows/ci.yml` (or equivalent) exists when any `tooling.stack.*_framework` is non-null
 11. Grep own execution log for `.env` reads/writes — zero allowed outside `.env.example` context
 
