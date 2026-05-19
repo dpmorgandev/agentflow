@@ -276,6 +276,23 @@ export interface FeatureGraphContext {
    */
   useRoundsOrchestration?: boolean;
   /**
+   * feat-079 (2026-05-19) — opt OUT of the reviewer-rejection → bugs.yaml
+   * bridge. Default false (bridge runs). Tests that exercise pre-bridge
+   * failure paths set this true to keep fixture stability. Production
+   * runs leave it undefined → bridge fires + auto-cascades to verify +
+   * /fix-bugs when at least one feature fails at reviewer's retry cap.
+   */
+  skipReviewerToBugsBridge?: boolean;
+  /**
+   * feat-081 (2026-05-19) — force `/build-to-spec-verify` to run even
+   * when no reviewer-rejection bugs were bridged but some feature failed
+   * for another reason (e.g. dependency-cascade, builder retry-cap). The
+   * bridge's bug count is the natural trigger; this is the operator's
+   * explicit-opt-in escape hatch when they want partial-failure verify
+   * regardless. Default undefined / false → verify gates on bridge-output.
+   */
+  runVerifyOnPartialFailure?: boolean;
+  /**
    * feat-024 Phase A — progress checkpoint tracker. Default: a real
    * tracker that writes `feature-graph-progress.json` on every state
    * transition (dispatch / agent boundary / merge / fail / abort) so
@@ -539,6 +556,16 @@ export interface FeatureResult {
    * Empty when every commit succeeded or was a legitimate no-op.
    */
   commitWarnings?: string[];
+  /**
+   * feat-079 (2026-05-19) — final ReviewerOutput when the feature failed at
+   * the reviewer's retry cap (`abortReason` starts with
+   * `reviewer-cap-exhausted`) OR was blocked by reviewer. Populated so the
+   * post-`runFeatureGraph` bridge can synthesize one `bugs.yaml` entry per
+   * `retryTarget` — the diagnostic the reviewer emitted is exactly what
+   * `/fix-bugs` needs to dispatch the named builder. undefined for all
+   * non-reviewer failure paths.
+   */
+  reviewerOutput?: ReviewerOutputType;
 }
 
 export interface FeatureGraphResult {
@@ -1274,6 +1301,7 @@ export async function runFeature(
           taskOutcomes,
           `reviewer-blocked: ${blockedDetail}`,
           commitWarnings,
+          result.reviewerOutput,
         );
       }
 
@@ -1423,6 +1451,7 @@ export async function runFeature(
             taskOutcomes,
             `reviewer-blocked: ${blockedDetail}`,
             commitWarnings,
+            reReview.reviewerOutput,
           );
         }
         // verdict === "needs-revision" still → continue loop
@@ -1445,6 +1474,7 @@ export async function runFeature(
           taskOutcomes,
           `reviewer-cap-exhausted (bug-109): ${detail}`,
           commitWarnings,
+          result.reviewerOutput,
         );
       }
 
@@ -2077,6 +2107,103 @@ function validateGitOutput(
   return parsed.success ? parsed.data : null;
 }
 
+/**
+ * feat-079 (2026-05-19) — bridge reviewer-rejected features into bug-plan
+ * files + bugs.yaml entries so the auto-cascade /fix-bugs loop picks them
+ * up. Walks `featureResults` for entries with `status: "failed"` AND a
+ * `reviewerOutput.retryTargets[]` populated. For each (feature × retryTarget)
+ * pair, computes a stable bug slug + invokes `scripts/file-bug-plan.mjs`'s
+ * programmatic API to write the plan file + append the bugs.yaml entry.
+ *
+ * Idempotent: re-running against the same featureResults produces no new
+ * filings (file-bug-plan.mjs's stable-slug + bugs.yaml ID dedup handle it).
+ *
+ * Returns the bug-plan IDs filed in this invocation (empty array when
+ * nothing was bridged).
+ */
+async function bridgeReviewerRejectionsToBugsYaml(args: {
+  projectRoot: string;
+  factoryRoot: string;
+  pipelineRunId: string;
+  featureResults: Record<string, FeatureResult>;
+}): Promise<string[]> {
+  const { projectRoot, factoryRoot, pipelineRunId, featureResults } = args;
+  const filed: string[] = [];
+
+  // Lazy-load the file-bug-plan helper. It's a .mjs ESM module shipped at
+  // factory root; we resolve from the factoryRoot the caller passed in.
+  type FileBugPlanFn = (args: {
+    projectDir: string;
+    violation: Record<string, unknown>;
+    pipelineRunId?: string;
+    iteration?: number;
+  }) => Promise<{ planId: string; planPath: string; bugId: string }>;
+  let fileBugPlan: FileBugPlanFn | undefined;
+  try {
+    // Resolve relative to factory root so this works against both the
+    // installed package layout + a dev-mode checkout.
+    const url = new URL(
+      `file://${factoryRoot.replace(/\\/g, "/").replace(/^([a-zA-Z]:)/, "/$1")}/scripts/file-bug-plan.mjs`,
+    );
+    const mod = (await import(url.href)) as { fileBugPlan?: FileBugPlanFn };
+    fileBugPlan = mod.fileBugPlan;
+  } catch {
+    // Helper unavailable (test environment without the script on disk).
+    return filed;
+  }
+  if (!fileBugPlan) return filed;
+
+  for (const [featureId, fr] of Object.entries(featureResults)) {
+    if (fr.status !== "failed") continue;
+    if (!fr.reviewerOutput) continue;
+    const issues = fr.reviewerOutput.issuesFound ?? [];
+    if (issues.length === 0) continue;
+    // Dedup: emit one bug per (retryAgent, file) tuple to avoid 10 near-
+    // identical entries when the reviewer surfaced 10 issues all on the
+    // same file.
+    const seenKeys = new Set<string>();
+    for (const issue of issues) {
+      const key = `${issue.retryTarget.agent}|${issue.filePath}`;
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      const violation = {
+        kind: "reviewer-rejection" as const,
+        featureId,
+        retryAgent: issue.retryTarget.agent,
+        taskIds: issue.retryTarget.taskIds ?? [],
+        dimension: issue.dimension,
+        message: issue.message,
+        filePath: issue.filePath,
+        ...(issue.line !== undefined ? { line: issue.line } : {}),
+        ...(issue.playbookSection
+          ? { playbookSection: issue.playbookSection }
+          : {}),
+        ...(issue.retryTarget.scope ? { scope: issue.retryTarget.scope } : {}),
+        ...(issue.retryTarget.errorContext
+          ? { errorContext: issue.retryTarget.errorContext }
+          : {}),
+      };
+      try {
+        // eslint-disable-next-line no-await-in-loop
+        const out = await fileBugPlan({
+          projectDir: projectRoot,
+          violation: violation as unknown as Record<string, unknown>,
+          pipelineRunId,
+          iteration: 1,
+        });
+        filed.push(out.bugId);
+      } catch (err) {
+        // eslint-disable-next-line no-console
+        console.error(
+          `[feature-graph] feat-079 bridge: failed to file plan for ${featureId}/${issue.retryTarget.agent} on ${issue.filePath}: ${(err as Error).message}`,
+        );
+      }
+    }
+  }
+
+  return filed;
+}
+
 function finish(
   featureId: string,
   status: FeatureStatus,
@@ -2086,6 +2213,7 @@ function finish(
   taskOutcomes: Record<string, "completed" | "failed">,
   abortReason?: string,
   commitWarnings?: readonly string[],
+  reviewerOutput?: ReviewerOutputType,
 ): FeatureResult {
   const result: FeatureResult = {
     featureId,
@@ -2099,6 +2227,7 @@ function finish(
   if (commitWarnings && commitWarnings.length > 0) {
     result.commitWarnings = [...commitWarnings];
   }
+  if (reviewerOutput) result.reviewerOutput = reviewerOutput;
   return result;
 }
 
@@ -2274,15 +2403,63 @@ export async function runFeatureGraph(
     }
   }
 
+  // ── feat-079 (2026-05-19): reviewer-rejection → bugs.yaml bridge ──────────
+  // BEFORE verify, walk failed features whose `reviewerOutput.retryTargets[]`
+  // is populated and synthesize one bugs.yaml entry per target. The
+  // /fix-bugs loop below picks these up as part of the auto-cascade. Empirical
+  // motivator: gotribe-tribe-membership (2026-05-18) — 3 reviewer-rejected
+  // features with crystal-clear retryTarget feedback that NEVER reached the
+  // bug-fixer because no bridge existed. See plans/active/feat-079.
+  let reviewerBugsFiled: string[] = [];
+  if (!ctx.skipReviewerToBugsBridge) {
+    try {
+      reviewerBugsFiled = await bridgeReviewerRejectionsToBugsYaml({
+        projectRoot: ctx.projectRoot,
+        factoryRoot: ctx.factoryRoot ?? process.cwd(),
+        pipelineRunId: ctx.pipelineRunId,
+        featureResults,
+      });
+      if (reviewerBugsFiled.length > 0) {
+        // eslint-disable-next-line no-console
+        console.error(
+          `[feature-graph] feat-079 bridge: filed ${reviewerBugsFiled.length} bug plans from reviewer-rejected features`,
+        );
+      }
+    } catch (err) {
+      // Best-effort: bridge failure must not abort the pipeline. The
+      // operator still has the failed-features list in result.failed[];
+      // worst case is they hand-file the bugs themselves.
+      // eslint-disable-next-line no-console
+      console.error(
+        `[feature-graph] feat-079 bridge: failed (${(err as Error).message}); operator will see failed features in result.failed[]`,
+      );
+    }
+  }
+
   // ── feat-022: post-merge build-to-spec verification ────────────────────────
   // Run iff every feature in the graph completed AND the stage isn't
-  // suppressed. If any feature failed, we skip — verification on a half-merged
-  // codebase produces noise. Failures here mark the run
-  // `completed-with-integration-failures` rather than failing it outright;
-  // bug plans land in `plans/active/` for the next builder pass.
+  // suppressed.
+  //
+  // feat-081 (2026-05-19): SOFTENED gate. The previous behavior skipped verify
+  // when ANY feature failed, marking the run "incomplete" and exiting — the
+  // operator inherited a populated bugs.yaml (from feat-079 above) but no
+  // verifier evidence + no /fix-bugs auto-cascade. New behavior: run verify
+  // even when some features failed, as long as the bridge filed at least one
+  // reviewer-rejection bug OR the operator has explicitly opted in via
+  // ctx.runVerifyOnPartialFailure. The merged-features state IS a coherent
+  // snapshot; partial verify on what DID land surfaces real downstream gaps
+  // + lets /fix-bugs action them in the same run.
+  //
+  // Failures here mark the run `completed-with-integration-failures` rather
+  // than failing it outright; bug plans land in `plans/active/` for the next
+  // builder pass.
   let verify: BuildToSpecVerifyOutputType | undefined;
   let status: FeatureGraphResult["status"] = "completed";
-  if (failed.size > 0) {
+  const partialFailureMode = failed.size > 0;
+  const shouldRunPartialVerify =
+    partialFailureMode &&
+    (reviewerBugsFiled.length > 0 || ctx.runVerifyOnPartialFailure === true);
+  if (partialFailureMode && !shouldRunPartialVerify) {
     status = "incomplete";
   } else if (!ctx.skipBuildToSpecVerify && completed.size > 0) {
     const verifyRunner =
@@ -2420,7 +2597,14 @@ export async function runFeatureGraph(
       // Status resolution per plan §Phase C:
       //   clean         → flip status back to "completed"
       //   any other     → leave at "completed-with-integration-failures"
-      if (bugLoopResult.status === "clean") {
+      //
+      // feat-081 (2026-05-19) — partialFailureMode runs NEVER flip back to
+      // "completed" even on clean loop exit. Some features failed at Mode B
+      // reviewer; even if the bug-fix loop closed all the bridged gaps, the
+      // operator should see that the build was partial. Surfaces as
+      // "completed-with-integration-failures" so the operator inherits a
+      // legible signal + can re-verify manually.
+      if (bugLoopResult.status === "clean" && !partialFailureMode) {
         status = "completed";
       } else {
         status = "completed-with-integration-failures";

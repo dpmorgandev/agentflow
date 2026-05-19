@@ -147,6 +147,25 @@ function stableSlugFor(violation) {
       .replace(/-+$/, "");
     return `walkthrough-step-${violation.step}-${elementSlug || "element"}`;
   }
+  // feat-079 — reviewer-rejection slug = (featureId, retryAgent, taskId-or-file)
+  // tuple. Stable across retries so a re-run of the feature-graph that
+  // produces the same rejection emits the same id + dedup fires.
+  if (violation.kind === "reviewer-rejection") {
+    const featSlug = slugify(violation.featureId)
+      .replace(/^feat-/, "")
+      .slice(0, 20)
+      .replace(/-+$/, "");
+    const agentShort = (violation.retryAgent ?? "builder")
+      .replace(/-builder$/, "")
+      .replace(/[^a-z]/g, "");
+    const anchor =
+      violation.taskIds?.[0] ??
+      (violation.filePath
+        ? path.basename(violation.filePath, path.extname(violation.filePath))
+        : "issue");
+    const anchorSlug = slugify(anchor).slice(0, 25).replace(/-+$/, "");
+    return `reviewer-${featSlug || "feature"}-${agentShort || "x"}-${anchorSlug || "issue"}`;
+  }
   // orphan-route
   return `orphan-route-${slugify(violation.routePattern ?? violation.path)}`;
 }
@@ -851,6 +870,82 @@ function walkthroughFindingBody(v) {
   return lines.join("\n");
 }
 
+// ─── feat-079: reviewerRejectionBody template ─────────────────────────────
+//
+// Mode B's per-feature agent_sequence rejected at the reviewer's retry cap.
+// The reviewer named a specific RetryTarget (agent + taskIds + file:line +
+// message). This bug is consumed by /fix-bugs which dispatches the named
+// builder with the exact diagnostic context the reviewer surfaced — the
+// recovery path the operator otherwise had to walk manually.
+function reviewerRejectionBody(v) {
+  const lines = [];
+  lines.push(
+    `# Reviewer rejected ${v.featureId} (${v.dimension}) at retry cap`,
+  );
+  lines.push("");
+  lines.push(
+    "Mode B reviewer pass marked the feature's `agent_sequence[]` as needs-revision twice; the retry cap exhausted before the named builder closed the gap.",
+  );
+  lines.push("");
+  lines.push("## Reviewer message");
+  lines.push("");
+  lines.push("```");
+  lines.push(v.message);
+  lines.push("```");
+  lines.push("");
+  lines.push("## Diagnostic");
+  lines.push("");
+  lines.push("| | Value |");
+  lines.push("| --- | --- |");
+  lines.push(`| **Feature** | \`${v.featureId}\` |`);
+  lines.push(`| **Dimension** | ${v.dimension} |`);
+  if (v.playbookSection) lines.push(`| **Playbook** | ${v.playbookSection} |`);
+  const loc = v.line ? `\`${v.filePath}:${v.line}\`` : `\`${v.filePath}\``;
+  lines.push(`| **Location** | ${loc} |`);
+  lines.push(`| **Retry target** | \`${v.retryAgent}\` |`);
+  if (Array.isArray(v.taskIds) && v.taskIds.length > 0) {
+    lines.push(
+      `| **Task IDs** | ${v.taskIds.map((t) => `\`${t}\``).join(", ")} |`,
+    );
+  }
+  if (v.scope) lines.push(`| **Scope** | ${v.scope} |`);
+  lines.push("");
+  if (v.errorContext) {
+    lines.push("## Error context");
+    lines.push("");
+    lines.push("```");
+    lines.push(v.errorContext);
+    lines.push("```");
+    lines.push("");
+  }
+  lines.push("## Fix approach");
+  lines.push("");
+  lines.push(
+    "The reviewer named `" +
+      v.retryAgent +
+      "` as the retry agent. `/fix-bugs` dispatches that builder with this entire bug body as the retry-context envelope. The builder should:",
+  );
+  lines.push("");
+  lines.push(
+    `1. Read \`${v.filePath}\`${v.line ? ` at line ${v.line}` : ""} to confirm the current state`,
+  );
+  lines.push(
+    "2. Apply the smallest diff that addresses the reviewer's diagnostic (above)",
+  );
+  lines.push(
+    "3. Update or add tests covering the named behavior; run them; confirm green",
+  );
+  lines.push("");
+  lines.push("## Validation");
+  lines.push("");
+  lines.push(
+    "After fix, the same reviewer review of the feature should NOT re-emit this issue on its `" +
+      v.dimension +
+      "` dimension.",
+  );
+  return lines.join("\n");
+}
+
 // ─── feat-026 Phase A: bugs.yaml writer ───────────────────────────────────
 //
 // In addition to writing the standalone bug-NNN-*.md plan, the verifier
@@ -873,6 +968,7 @@ function bugSourceFor(violation) {
   if (violation.kind === "parity-divergence") return "visual-parity";
   if (violation.kind === "perceptual-finding") return "perceptual-divergence";
   if (violation.kind === "walkthrough-finding") return "walkthrough-divergence";
+  if (violation.kind === "reviewer-rejection") return "reviewer-rejection";
   return "reachability-orphan"; // both orphan-component + orphan-route
 }
 
@@ -1496,6 +1592,46 @@ function buildBugEntry({
     if (violation.category !== undefined)
       walkthrough.category = violation.category;
     entry.walkthrough = walkthrough;
+  } else if (violation.kind === "reviewer-rejection") {
+    // feat-079 — surface the reviewer's structured retryTarget so the
+    // dispatched bug-fixer reads the exact diagnostic the reviewer
+    // emitted. agentSequence is overridden BELOW to dispatch the named
+    // builder + tester + reviewer (the standard "build → test → re-review"
+    // recovery shape the reviewer's retryTarget implies).
+    const reviewer = {
+      featureId: violation.featureId,
+      retryAgent: violation.retryAgent,
+      taskIds: Array.isArray(violation.taskIds) ? violation.taskIds : [],
+      dimension: violation.dimension,
+      message: violation.message,
+      filePath: violation.filePath,
+    };
+    if (violation.line !== undefined) reviewer.line = violation.line;
+    if (violation.playbookSection !== undefined)
+      reviewer.playbookSection = violation.playbookSection;
+    if (violation.scope !== undefined) reviewer.scope = violation.scope;
+    if (violation.errorContext !== undefined)
+      reviewer.errorContext = violation.errorContext;
+    entry.reviewer = reviewer;
+    // Override agentSequence: dispatch the reviewer-named builder, then
+    // tester (re-author edge tests for the fix), then reviewer (confirms
+    // the gap closed). The reviewer's RetryTarget IS the contract.
+    entry.agentSequence = [violation.retryAgent, "tester", "reviewer"];
+    // owningFeature is the rejected feature itself (not from relatedOrphan).
+    entry.owningFeature = violation.featureId;
+    // affectsFiles: the file the reviewer named is the primary fix-site.
+    if (violation.filePath) {
+      entry.affectsFiles = [violation.filePath];
+    }
+    // Seed errorLog with the reviewer's verbatim message so the bug-fixer's
+    // retry-context envelope carries it (fix-bugs-loop's
+    // buildRetryContextMessage reads errorLog[0]).
+    entry.errorLog = [
+      `[reviewer-rejection] ${violation.dimension}: ${violation.message}`,
+    ];
+    if (violation.errorContext) {
+      entry.errorLog.push(`[reviewer-error-context] ${violation.errorContext}`);
+    }
   }
   return entry;
 }
@@ -1612,6 +1748,18 @@ function summaryFor(violation) {
     // feat-069 — behavioral finding from the AI walkthrough. The
     // observation is the primary signal; step + element are anchors.
     return `Walkthrough step ${violation.step} (${violation.element}): ${violation.observation}`.slice(
+      0,
+      200,
+    );
+  }
+  if (violation.kind === "reviewer-rejection") {
+    // feat-079 — reviewer-rejected feature at Mode B retry cap. The
+    // reviewer's verbatim message is the primary signal; featureId +
+    // dimension + filePath are anchors.
+    const loc = violation.line
+      ? `${violation.filePath}:${violation.line}`
+      : violation.filePath;
+    return `${violation.featureId} (${violation.dimension}): ${violation.message} [${loc}]`.slice(
       0,
       200,
     );
@@ -1780,6 +1928,8 @@ export async function fileBugPlan({
     body = perceptualFindingBody(violation);
   } else if (violation.kind === "walkthrough-finding") {
     body = walkthroughFindingBody(violation);
+  } else if (violation.kind === "reviewer-rejection") {
+    body = reviewerRejectionBody(violation);
   } else if (violation.kind === "orphan-component") {
     body = orphanComponentBody(violation);
   } else {
@@ -1803,6 +1953,9 @@ export async function fileBugPlan({
     // Reference the mockup as the contract; the build-to-spec wrapper
     // doesn't know which page.tsx renders the screen.
     affected.push(`docs/screens/webapp/${violation.screen}.html`);
+  } else if (violation.kind === "reviewer-rejection") {
+    // feat-079 — reviewer named the file:line. That's the canonical fix-site.
+    if (violation.filePath) affected.push(violation.filePath);
   } else {
     affected.push(violation.path);
   }
@@ -1814,7 +1967,9 @@ export async function fileBugPlan({
       ? (relatedOrphan?.owningFeature ?? null)
       : violation.kind === "parity-divergence"
         ? null
-        : violation.owningFeature;
+        : violation.kind === "reviewer-rejection"
+          ? violation.featureId // feat-079 — the rejected feature itself
+          : violation.owningFeature;
 
   const branch = `fix/${planId}`;
 
