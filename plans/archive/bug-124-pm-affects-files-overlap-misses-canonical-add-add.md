@@ -1,12 +1,12 @@
 ---
 id: bug-124-pm-affects-files-overlap-misses-canonical-add-add
 type: bug
-status: approved
+status: archived
 approved-at: 2026-05-18
 approved-by: human
 author-agent: claude-opus-4-7
 created: 2026-05-18
-updated: 2026-05-18
+updated: 2026-05-19
 parent-plan: null
 supersedes: null
 superseded-by: null
@@ -119,3 +119,32 @@ Add to PM SKILL.md §4b a worked example explicitly covering the add/add literal
 ## Attempt Log
 
 _None yet — plan in draft._
+
+---
+
+# COMPLETION RECORD
+
+```yaml
+completed: 2026-05-19
+outcome: success
+actual-files-changed:
+  - .claude/skills/pm/SKILL.md (modified) # §4b three-tier algorithm + sentinel
+  - .claude/agents/project-manager.md (modified) # mirror of §4b in agent prompt
+  - scripts/validate-tasks-yaml.mjs (modified) # invariant 5 hard-fails missing sentinel
+  - scripts/detect-affects-files-overlaps.mjs (created) # read-only reference impl
+  - projects/gotribe-event-calendar/docs/tasks.yaml (modified, project repo) # retro-fix
+commits:
+  - hash: 8193b3c
+    message: "fix(bug-124): PM affects_files overlap detection — three-tier check + sentinel"
+attempts: 1
+lessons:
+  - "Tier 1 literal-equal MUST be its own check, not folded into a glob-matching step. The empirical bug-124 case (both features list `apps/api/src/server.ts` verbatim) doesn't fire on a glob-overlap algorithm that requires either side to contain a `*` because there are no globs to expand. A path-equality check is trivial but it has to be authored explicitly."
+  - "Sentinel warnings turn 'no warnings present' from AMBIGUOUS into LOAD-BEARING. Pre-fix, an empty tasks.yaml.warnings[] could mean 'PM ran §4b clean' OR 'PM skipped §4b entirely' — indistinguishable. The `file-affinity-no-overlaps` sentinel (plus validator invariant 5 hard-failing on its absence) makes silent skipping a stage failure. Same pattern useful anywhere we want to verify an OPTIONAL step ran."
+  - "Three-tier overlap (literal/literal, glob/literal, glob/glob) is semantically distinct. The glob-matching code path can't subsume the literal-equal path because the regex compiler choked on `[\]]` escape ordering — needed a sentinel-placeholder hop (§§DOUBLESTAR§§) to convert `**` before single `*`. Reference-impl complexity is the cost; PM agents typing this by hand will likely cut corners — that's why the helper script exists."
+  - "When the validator change rejected the existing tasks.yaml on first run, that was the GOOD outcome — bug confirmed, fix verified-by-failure. Don't see a freshly-rejected fixture as a regression; see it as the empirical motivator landing on its proper place in the timeline."
+test-results:
+  unit: 412/414 passed (2 pre-existing failures in user-flows-manifest tests, unrelated)
+  integration: n/a (no integration suite for PM SKILL)
+  validator: gotribe-event-calendar/docs/tasks.yaml validates clean post-retro-fix
+duration-minutes: 75
+```

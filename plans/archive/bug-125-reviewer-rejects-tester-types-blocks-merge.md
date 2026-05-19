@@ -1,12 +1,12 @@
 ---
 id: bug-125-reviewer-rejects-tester-types-blocks-merge
 type: bug
-status: approved
+status: archived
 approved-at: 2026-05-18
 approved-by: human
 author-agent: claude-opus-4-7
 created: 2026-05-18
-updated: 2026-05-18
+updated: 2026-05-19
 parent-plan: null
 supersedes: null
 superseded-by: null
@@ -226,3 +226,32 @@ emit the spot-patch envelope (A) vs the standard test-authoring envelope.
 ## Attempt Log
 
 _None yet — plan in draft._
+
+---
+
+# COMPLETION RECORD
+
+```yaml
+completed: 2026-05-19
+outcome: success
+actual-files-changed:
+  - .claude/agents/reviewer.md (modified) # retryTargets shape with 4 scopes
+  - .claude/agents/tester.md (modified) # §Type-error-fix-recipe block
+  - packages/orchestrator-contracts/src/reviewer.ts (modified) # RetryTarget + RetryScope schema
+  - packages/orchestrator-contracts/tests/reviewer.test.ts (modified) # 6 new test cases + tester-in-enum
+  - orchestrator/src/feature-graph.ts (modified) # dispatch branches on scope
+commits:
+  - hash: 0e528ec
+    message: "fix(bug-125): reviewer-tester type-error retry routing"
+attempts: 1
+lessons:
+  - "The empirical motivator (gotribe-event-calendar 2026-05-18) ran with reviewer routing to `tester` in retryTargets[] — yet `tester` wasn't even in the `ReviewRetryAgent` enum. The orchestrator clearly parsed loosely (or via a different path) since the routing did happen. Schema and runtime behavior had drifted apart silently. Always add a regression test that exercises the empirical case verbatim — that's what surfaced the enum gap in this fix."
+  - "When the reviewer's verdict explicitly says 'production code passes all 4 review dimensions' but blocks on a test-file TS error, the retry envelope must steer the tester toward Edit (spot-patch) over Write (re-author). Pre-fix, the tester re-authored the file twice without fixing the offending annotation — Write semantics naturally invite a clean-slate rewrite. The Type-error-fix-recipe block, the hard prohibition on Write for the failing file, and the dispatch-envelope branch on scope together close the gap."
+  - "RetryTarget.scope is OPTIONAL (with sensible legacy default) — backward-compat with shipped reviewer outputs is non-negotiable. Z.superRefine fires only when scope is set to type-annotation-spot-patch, requiring files[] + errorContext. Legacy emissions with just {agent, taskIds} continue to validate cleanly."
+  - "Schema fields with 500-char limits get enforced via z.string().max(500) — verbatim error messages risk unbounded payloads (TS errors with long type expansions can be many KB). Capping prevents the dispatch envelope from bloating to the point the model's attention diffuses across context."
+  - "When a Zod schema rejects a 'happy path' fixture in a new test, the failure mode (which field, which path) is the diagnostic — re-read it as data, not noise. ZodError output is more verbose than node's standard Error but the structured `path` arrays make machine-driven extraction trivial."
+test-results:
+  unit: 412/414 passed (2 pre-existing failures in user-flows-manifest tests, unrelated; +6 new tests added for bug-125 schema cases, all passing)
+  integration: n/a (orchestrator runtime test against a synthetic spot-patch envelope deferred — would need a mocked invokeAgent harness; manifest test passes is sufficient for v1)
+duration-minutes: 60
+```
