@@ -4781,3 +4781,365 @@ describe("invokeAgent — feat-031 systemPrompt prompt-cache wiring", () => {
     expect(sp.excludeDynamicSections).toBe(true);
   });
 });
+
+// ─── bug-132 dispatch transcripts ─────────────────────────────────────────
+//
+// Per-dispatch JSON persisted to
+// `.claude/state/<runId>/dispatches/<featureId>/<agent>-attempt-<N>.json`.
+// Sibling to stall-log.json; captures input prompt + retry context + parsed
+// output + cost + model so post-hoc diagnosis is one Read away. Best-effort:
+// silent no-op when cfg.pipelineRunId is unset (back-compat with most legacy
+// tests). See plans/active/bug-132-orchestrator-dispatch-transcripts.md.
+
+describe("invokeAgent — bug-132 dispatch transcripts", () => {
+  const TEST_RUN_ID = "test-run-bug-132";
+
+  function dispatchDir(): string {
+    return join(
+      projectRoot,
+      ".claude",
+      "state",
+      TEST_RUN_ID,
+      "dispatches",
+      "feat-auth",
+    );
+  }
+
+  function readTranscript(
+    agent: string,
+    n: number,
+  ): {
+    dispatchedAt: string;
+    completedAt: string | null;
+    agent: string;
+    featureId: string;
+    taskIds: string[];
+    attemptN: number;
+    input: { prompt: string; retryContext: unknown; preLoadedContext: unknown };
+    output: Record<string, unknown>;
+    costUsd: number;
+    model: string;
+    modelEffort: string | null;
+  } {
+    const path = join(dispatchDir(), `${agent}-attempt-${n}.json`);
+    if (!existsSync(path)) {
+      throw new Error(`expected transcript at ${path}`);
+    }
+    return JSON.parse(readFileSync(path, "utf8"));
+  }
+
+  it("success path — writes transcript with parsed output + model + cost + prompt", async () => {
+    const budget = mkBudget();
+    const queryFn = makeFakeQuery(() => ({
+      subtype: "success",
+      structured_output: { taskOutcomes: { t1: "completed" } },
+      total_cost_usd: 0.42,
+    }));
+    const invoke = createInvokeAgent({
+      projectRoot,
+      pipelineRunId: TEST_RUN_ID,
+      budget,
+      flags: [],
+      queryFn,
+      modelConfigOverride: {
+        globalPath: globalYaml,
+        projectPath: join(projectRoot, "no-project.yaml"),
+      },
+    });
+    await invoke({
+      agent: "backend-builder",
+      cwd: join(projectRoot, ".claude", "worktrees", "feat-auth"),
+      featureContext,
+      tasks: [task1],
+    });
+    const t = readTranscript("backend-builder", 1);
+    expect(t.agent).toBe("backend-builder");
+    expect(t.featureId).toBe("feat-auth");
+    expect(t.taskIds).toEqual(["t1"]);
+    expect(t.attemptN).toBe(1);
+    expect(t.completedAt).not.toBeNull();
+    expect(t.input.prompt).toContain("backend-builder");
+    expect(t.input.prompt).toContain("t1");
+    expect(t.input.retryContext).toBeNull();
+    expect(t.input.preLoadedContext).toBeNull();
+    expect(t.output.taskStatus).toEqual({ t1: "completed" });
+    expect(t.output.errors).toEqual({});
+    expect(t.output.lastWritingAgent).toBe("backend-builder");
+    expect(t.costUsd).toBeCloseTo(0.42, 4);
+    expect(t.model).toBe("claude-sonnet-4-6");
+    expect(t.modelEffort).toBe("medium");
+  });
+
+  it("config-fail return path — writes transcript with skippedReason + zero cost", async () => {
+    const budget = mkBudget();
+    // No `security` entry in globalYaml → readModelConfig throws → config-fail path.
+    const invoke = createInvokeAgent({
+      projectRoot,
+      pipelineRunId: TEST_RUN_ID,
+      budget,
+      queryFn: makeFakeQuery(() => ({
+        subtype: "success",
+        structured_output: { taskOutcomes: { t1: "completed" } },
+      })),
+      modelConfigOverride: {
+        globalPath: globalYaml,
+        projectPath: join(projectRoot, "no-project.yaml"),
+      },
+    });
+    await invoke({
+      agent: "security",
+      cwd: join(projectRoot, ".claude", "worktrees", "feat-auth"),
+      featureContext,
+      tasks: [{ ...task1, agent: "security" }],
+    });
+    const t = readTranscript("security", 1);
+    expect(t.output.taskStatus).toEqual({ t1: "failed" });
+    expect(t.output.skippedReason).toContain("not configured");
+    expect(t.costUsd).toBe(0);
+    expect(t.model).toBe("unknown");
+    expect(t.input.prompt).toBe("");
+  });
+
+  it("non-success subtype return path — writes transcript with errors + recorded cost", async () => {
+    const budget = mkBudget();
+    const queryFn = makeFakeQuery(() => ({
+      subtype: "error_during_execution",
+      total_cost_usd: 0.07,
+    }));
+    const invoke = createInvokeAgent({
+      projectRoot,
+      pipelineRunId: TEST_RUN_ID,
+      budget,
+      flags: [],
+      queryFn,
+      modelConfigOverride: {
+        globalPath: globalYaml,
+        projectPath: join(projectRoot, "no-project.yaml"),
+      },
+    });
+    await invoke({
+      agent: "backend-builder",
+      cwd: join(projectRoot, ".claude", "worktrees", "feat-auth"),
+      featureContext,
+      tasks: [task1],
+    });
+    const t = readTranscript("backend-builder", 1);
+    expect(t.output.taskStatus).toEqual({ t1: "failed" });
+    expect(t.output.errors).toEqual({ t1: "error_during_execution" });
+    expect(t.costUsd).toBeCloseTo(0.07, 4);
+    expect(t.input.prompt).toContain("backend-builder");
+    expect(t.model).toBe("claude-sonnet-4-6");
+  });
+
+  it("parse-fail return path — writes transcript with parse-error message in errors", async () => {
+    const budget = mkBudget();
+    const queryFn = makeFakeQuery(() => ({
+      subtype: "success",
+      result: "not parseable",
+      total_cost_usd: 0.03,
+    }));
+    const invoke = createInvokeAgent({
+      projectRoot,
+      pipelineRunId: TEST_RUN_ID,
+      budget,
+      flags: [],
+      queryFn,
+      modelConfigOverride: {
+        globalPath: globalYaml,
+        projectPath: join(projectRoot, "no-project.yaml"),
+      },
+    });
+    await invoke({
+      agent: "backend-builder",
+      cwd: join(projectRoot, ".claude", "worktrees", "feat-auth"),
+      featureContext,
+      tasks: [task1],
+    });
+    const t = readTranscript("backend-builder", 1);
+    expect(t.output.taskStatus).toEqual({ t1: "failed" });
+    const errMsg = (t.output.errors as Record<string, string>).t1!;
+    expect(errMsg).toContain("no parseable outcome JSON");
+    expect(t.costUsd).toBeCloseTo(0.03, 4);
+  });
+
+  it("query-threw return path — writes transcript with query error in errors map", async () => {
+    const budget = mkBudget();
+    const queryFn = makeFakeQuery(() => ({
+      subtype: "success",
+      throwInstead: new Error("simulated SDK explosion"),
+    }));
+    const invoke = createInvokeAgent({
+      projectRoot,
+      pipelineRunId: TEST_RUN_ID,
+      budget,
+      flags: [],
+      queryFn,
+      modelConfigOverride: {
+        globalPath: globalYaml,
+        projectPath: join(projectRoot, "no-project.yaml"),
+      },
+    });
+    await invoke({
+      agent: "backend-builder",
+      cwd: join(projectRoot, ".claude", "worktrees", "feat-auth"),
+      featureContext,
+      tasks: [task1],
+    });
+    const t = readTranscript("backend-builder", 1);
+    expect(t.output.taskStatus).toEqual({ t1: "failed" });
+    expect((t.output.errors as Record<string, string>).t1).toContain(
+      "simulated SDK explosion",
+    );
+    expect(t.costUsd).toBe(0);
+  });
+
+  it("captures retryContext + preLoadedContext on the transcript when present", async () => {
+    const budget = mkBudget();
+    const queryFn = makeFakeQuery(() => ({
+      subtype: "success",
+      structured_output: { taskOutcomes: { t1: "completed" } },
+      total_cost_usd: 0.01,
+    }));
+    const invoke = createInvokeAgent({
+      projectRoot,
+      pipelineRunId: TEST_RUN_ID,
+      budget,
+      flags: [],
+      queryFn,
+      modelConfigOverride: {
+        globalPath: globalYaml,
+        projectPath: join(projectRoot, "no-project.yaml"),
+      },
+    });
+    await invoke({
+      agent: "backend-builder",
+      cwd: join(projectRoot, ".claude", "worktrees", "feat-auth"),
+      featureContext,
+      tasks: [task1],
+      retryContext: {
+        taskId: "t1",
+        errorMessage: "prior dispatch failed because X",
+      },
+      preLoadedContext: "# pre-loaded markdown\n...",
+    });
+    const t = readTranscript("backend-builder", 1);
+    expect(t.input.retryContext).toEqual({
+      taskId: "t1",
+      errorMessage: "prior dispatch failed because X",
+    });
+    expect(t.input.preLoadedContext).toBe("# pre-loaded markdown\n...");
+  });
+
+  it("auto-bumps attemptN when a transcript at the candidate slot already exists", async () => {
+    const budget = mkBudget();
+    const queryFn = makeFakeQuery(() => ({
+      subtype: "success",
+      structured_output: { taskOutcomes: { t1: "completed" } },
+      total_cost_usd: 0.01,
+    }));
+    const invoke = createInvokeAgent({
+      projectRoot,
+      pipelineRunId: TEST_RUN_ID,
+      budget,
+      flags: [],
+      queryFn,
+      modelConfigOverride: {
+        globalPath: globalYaml,
+        projectPath: join(projectRoot, "no-project.yaml"),
+      },
+    });
+    // Three back-to-back dispatches for the same agent + feature; without
+    // attemptN threaded by the caller, the auto-bump should produce
+    // attempt-1.json, attempt-2.json, attempt-3.json.
+    await invoke({
+      agent: "backend-builder",
+      cwd: join(projectRoot, ".claude", "worktrees", "feat-auth"),
+      featureContext,
+      tasks: [task1],
+    });
+    await invoke({
+      agent: "backend-builder",
+      cwd: join(projectRoot, ".claude", "worktrees", "feat-auth"),
+      featureContext,
+      tasks: [task1],
+    });
+    await invoke({
+      agent: "backend-builder",
+      cwd: join(projectRoot, ".claude", "worktrees", "feat-auth"),
+      featureContext,
+      tasks: [task1],
+    });
+    expect(
+      existsSync(join(dispatchDir(), "backend-builder-attempt-1.json")),
+    ).toBe(true);
+    expect(
+      existsSync(join(dispatchDir(), "backend-builder-attempt-2.json")),
+    ).toBe(true);
+    expect(
+      existsSync(join(dispatchDir(), "backend-builder-attempt-3.json")),
+    ).toBe(true);
+    // Each transcript reflects its actual N in the JSON body too.
+    expect(readTranscript("backend-builder", 1).attemptN).toBe(1);
+    expect(readTranscript("backend-builder", 2).attemptN).toBe(2);
+    expect(readTranscript("backend-builder", 3).attemptN).toBe(3);
+  });
+
+  it("honors explicit attemptN from caller (preferred path once callers thread it)", async () => {
+    const budget = mkBudget();
+    const queryFn = makeFakeQuery(() => ({
+      subtype: "success",
+      structured_output: { taskOutcomes: { t1: "completed" } },
+      total_cost_usd: 0.01,
+    }));
+    const invoke = createInvokeAgent({
+      projectRoot,
+      pipelineRunId: TEST_RUN_ID,
+      budget,
+      flags: [],
+      queryFn,
+      modelConfigOverride: {
+        globalPath: globalYaml,
+        projectPath: join(projectRoot, "no-project.yaml"),
+      },
+    });
+    await invoke({
+      agent: "backend-builder",
+      cwd: join(projectRoot, ".claude", "worktrees", "feat-auth"),
+      featureContext,
+      tasks: [task1],
+      attemptN: 5,
+    });
+    expect(
+      existsSync(join(dispatchDir(), "backend-builder-attempt-5.json")),
+    ).toBe(true);
+    expect(readTranscript("backend-builder", 5).attemptN).toBe(5);
+  });
+
+  it("no-op when cfg.pipelineRunId is unset — back-compat with legacy tests", async () => {
+    const budget = mkBudget();
+    const queryFn = makeFakeQuery(() => ({
+      subtype: "success",
+      structured_output: { taskOutcomes: { t1: "completed" } },
+      total_cost_usd: 0.01,
+    }));
+    const invoke = createInvokeAgent({
+      projectRoot,
+      // pipelineRunId intentionally omitted
+      budget,
+      flags: [],
+      queryFn,
+      modelConfigOverride: {
+        globalPath: globalYaml,
+        projectPath: join(projectRoot, "no-project.yaml"),
+      },
+    });
+    await invoke({
+      agent: "backend-builder",
+      cwd: join(projectRoot, ".claude", "worktrees", "feat-auth"),
+      featureContext,
+      tasks: [task1],
+    });
+    // No dispatches/ directory should have been created.
+    expect(existsSync(join(projectRoot, ".claude", "state"))).toBe(false);
+  });
+});
