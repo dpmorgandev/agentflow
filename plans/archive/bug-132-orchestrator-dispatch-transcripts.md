@@ -1,7 +1,7 @@
 ---
 id: bug-132-orchestrator-dispatch-transcripts
 type: bug
-status: draft
+status: completed
 author-agent: claude-opus-4-7
 created: 2026-05-19
 updated: 2026-05-19
