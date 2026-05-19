@@ -2174,12 +2174,27 @@ function injectAuditViolations(
   flagged: boolean,
   errors: Record<string, string>,
 ): number {
+  // bug-133: read brief.md from the worktree (the worktree carries the
+  // project's brief.md per-commit) so the brief-scoped-out-enrichment
+  // detector has its cross-reference target. Best-effort: a missing
+  // brief.md silently disables that detector (no false negatives for
+  // the other 6 patterns).
+  let briefContent: string | undefined;
+  try {
+    const briefPath = join(cwd, "brief.md");
+    if (existsSync(briefPath)) {
+      briefContent = readFileSync(briefPath, "utf8");
+    }
+  } catch {
+    /* brief read is best-effort */
+  }
   let violations: AuditViolation[] = [];
   try {
     const result = auditTesterDiff({
       worktreePath: cwd,
       baseRef,
       genuineProductBugsFlagged: flagged,
+      ...(briefContent !== undefined ? { briefContent } : {}),
     });
     violations = result.blocking;
   } catch (err) {
