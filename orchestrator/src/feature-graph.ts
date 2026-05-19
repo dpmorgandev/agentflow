@@ -1301,13 +1301,44 @@ export async function runFeature(
           );
           if (targetTasks.length === 0) continue;
           const issuesForAgent = issuesByAgent.get(targetAgent) ?? [];
-          const hardConstraint =
-            `HARD CONSTRAINT — REVIEWER REJECTED A PRIOR ATTEMPT\n` +
-            `The reviewer flagged the following issue(s) on this feature:\n` +
-            issuesForAgent.map((s) => `  - ${s}`).join("\n") +
-            `\nYou MUST apply these exact fixes. Do not re-implement from ` +
-            `the task spec — extend the existing implementation with the ` +
-            `named changes. Run lint+typecheck+test, then report completed.`;
+
+          // bug-125: branch envelope on retryTarget.scope. The
+          // "type-annotation-spot-patch" envelope steers the tester to
+          // Edit-not-Write per .claude/agents/tester.md §Type-error-fix-recipe.
+          // Other scopes (or omitted scope) use the legacy generic envelope.
+          let hardConstraint: string;
+          if (target.scope === "type-annotation-spot-patch") {
+            const filesBlock = (target.files ?? [])
+              .map((f) => `  - ${f}`)
+              .join("\n");
+            hardConstraint =
+              `HARD CONSTRAINT — TYPE-ERROR SPOT-PATCH (bug-125)\n` +
+              `The reviewer rejected on a TypeScript / type-system error in a ` +
+              `test file YOU authored. Your job is NOT to re-author the file ` +
+              `from scratch — apply the smallest possible patch that clears ` +
+              `the error while preserving every existing test name + body.\n\n` +
+              `retryScope: type-annotation-spot-patch\n` +
+              `failingFile(s):\n${filesBlock}\n` +
+              `tsError: ${target.errorContext ?? "(see issuesFound for details)"}\n\n` +
+              `Reviewer issue(s) for context:\n` +
+              issuesForAgent.map((s) => `  - ${s}`).join("\n") +
+              `\n\nRecipe (per .claude/agents/tester.md §Type-error-fix-recipe):\n` +
+              `  1. Read the named line(s) in the failing file.\n` +
+              `  2. Edit (NOT Write) — apply the minimum-viable patch.\n` +
+              `  3. Re-run pnpm typecheck; confirm the error is gone.\n` +
+              `  4. Re-run the affected test file; confirm no regression.\n` +
+              `Hard prohibition: do NOT use Write on the failing file. ` +
+              `Write overwrites the whole file and risks re-introducing the ` +
+              `same mistake. Edit with a precise old_string/new_string is the contract.`;
+          } else {
+            hardConstraint =
+              `HARD CONSTRAINT — REVIEWER REJECTED A PRIOR ATTEMPT\n` +
+              `The reviewer flagged the following issue(s) on this feature:\n` +
+              issuesForAgent.map((s) => `  - ${s}`).join("\n") +
+              `\nYou MUST apply these exact fixes. Do not re-implement from ` +
+              `the task spec — extend the existing implementation with the ` +
+              `named changes. Run lint+typecheck+test, then report completed.`;
+          }
 
           attempts += 1;
           const retryResult = await ctx.invokeAgent({

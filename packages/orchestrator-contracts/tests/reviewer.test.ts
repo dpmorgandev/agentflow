@@ -90,8 +90,8 @@ describe("ReviewRetryAgent enum", () => {
     }
   });
 
-  it("rejects tester (retries don't route back to tester)", () => {
-    expect(() => ReviewRetryAgent.parse("tester")).toThrow();
+  it("accepts tester (bug-125: reviewer can route to tester on test-file type errors)", () => {
+    expect(ReviewRetryAgent.parse("tester")).toBe("tester");
   });
 
   it("rejects reviewer (reviewer can't retry itself)", () => {
@@ -130,6 +130,74 @@ describe("RetryTarget", () => {
     expect(() =>
       RetryTarget.parse({ agent: "backend-builder", taskIds: [] }),
     ).toThrow();
+  });
+
+  describe("bug-125 scope / files / errorContext fields", () => {
+    it("accepts type-annotation-spot-patch with required files + errorContext", () => {
+      const parsed = RetryTarget.parse({
+        agent: "tester",
+        taskIds: ["event-detail-tests"],
+        scope: "type-annotation-spot-patch",
+        files: ["apps/web/playwright/global-setup.test.ts:84,169"],
+        errorContext:
+          "TS2769: ([url]: [string]) — argument of type tuple is not assignable to (...args: string[])",
+      });
+      expect(parsed.scope).toBe("type-annotation-spot-patch");
+      expect(parsed.files?.length).toBe(1);
+      expect(parsed.errorContext).toMatch(/TS2769/);
+    });
+
+    it("rejects type-annotation-spot-patch missing files[]", () => {
+      expect(() =>
+        RetryTarget.parse({
+          agent: "tester",
+          taskIds: ["t1"],
+          scope: "type-annotation-spot-patch",
+          errorContext: "TS2769: ...",
+        }),
+      ).toThrow(/files\[\] populated/);
+    });
+
+    it("rejects type-annotation-spot-patch missing errorContext", () => {
+      expect(() =>
+        RetryTarget.parse({
+          agent: "tester",
+          taskIds: ["t1"],
+          scope: "type-annotation-spot-patch",
+          files: ["foo.test.ts:1"],
+        }),
+      ).toThrow(/errorContext/);
+    });
+
+    it("accepts production-logic-fix without files/errorContext", () => {
+      const parsed = RetryTarget.parse({
+        agent: "backend-builder",
+        taskIds: ["api-fix"],
+        scope: "production-logic-fix",
+      });
+      expect(parsed.scope).toBe("production-logic-fix");
+      expect(parsed.files).toBeUndefined();
+    });
+
+    it("accepts legacy emission without scope (backward-compat)", () => {
+      const parsed = RetryTarget.parse({
+        agent: "tester",
+        taskIds: ["t1"],
+      });
+      expect(parsed.scope).toBeUndefined();
+    });
+
+    it("rejects errorContext over 500 chars", () => {
+      expect(() =>
+        RetryTarget.parse({
+          agent: "tester",
+          taskIds: ["t1"],
+          scope: "type-annotation-spot-patch",
+          files: ["foo.test.ts:1"],
+          errorContext: "x".repeat(501),
+        }),
+      ).toThrow();
+    });
   });
 });
 

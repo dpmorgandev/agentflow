@@ -36,16 +36,72 @@ export const ReviewRetryAgent = z.enum([
   "backend-builder",
   "web-frontend-builder",
   "mobile-frontend-builder",
+  "tester",
   "architect",
   "pm",
 ]);
 export type ReviewRetryAgent = z.infer<typeof ReviewRetryAgent>;
 
-export const RetryTarget = z.object({
-  agent: ReviewRetryAgent,
-  /** Task IDs from the feature's tasks.yaml that this agent should revisit. */
-  taskIds: z.array(z.string().min(1)).min(1),
-});
+/**
+ * Bug-125: scope hint that tells the orchestrator dispatch template which
+ * retry envelope to build. Optional for backward-compat with legacy reviewer
+ * outputs; STRONGLY recommended on every new emission.
+ *
+ *   - `type-annotation-spot-patch`: TS error in a test file the named agent
+ *     authored. MUST also populate `files[]` + `errorContext`. Dispatch
+ *     emits a spot-patch envelope (Edit-not-Write) per tester.md
+ *     §Type-error-fix-recipe.
+ *   - `production-logic-fix`: production code defect; standard re-author.
+ *   - `test-rewrite`: test-authoring noise; tester re-authors normally.
+ *   - `merge-conflict`: lockfile / source contention recovery (bug-012).
+ */
+export const RetryScope = z.enum([
+  "type-annotation-spot-patch",
+  "production-logic-fix",
+  "test-rewrite",
+  "merge-conflict",
+]);
+export type RetryScope = z.infer<typeof RetryScope>;
+
+export const RetryTarget = z
+  .object({
+    agent: ReviewRetryAgent,
+    /** Task IDs from the feature's tasks.yaml that this agent should revisit. */
+    taskIds: z.array(z.string().min(1)).min(1),
+    /** Bug-125: scope hint for dispatch envelope selection. */
+    scope: RetryScope.optional(),
+    /**
+     * Bug-125: exact failing file:line(s). Required when
+     * `scope === "type-annotation-spot-patch"`. Format: `path` or
+     * `path:line` or `path:line1,line2`.
+     */
+    files: z.array(z.string().min(1)).optional(),
+    /**
+     * Bug-125: verbatim compiler/test-runner error message. Surfaces to
+     * the retry agent inside its dispatch envelope. Max 500 chars.
+     */
+    errorContext: z.string().max(500).optional(),
+  })
+  .superRefine((val, ctx) => {
+    if (val.scope === "type-annotation-spot-patch") {
+      if (!val.files || val.files.length === 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message:
+            "retryTarget.scope='type-annotation-spot-patch' requires files[] populated with at least one path:line entry (bug-125)",
+          path: ["files"],
+        });
+      }
+      if (!val.errorContext || val.errorContext.trim().length === 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message:
+            "retryTarget.scope='type-annotation-spot-patch' requires errorContext with the verbatim TS error (bug-125)",
+          path: ["errorContext"],
+        });
+      }
+    }
+  });
 export type RetryTarget = z.infer<typeof RetryTarget>;
 
 /**

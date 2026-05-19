@@ -79,6 +79,28 @@ The "interpretive latitude" carve-out is for test-authoring noise (selector ambi
 
 See `.claude/rules/testing-policy.md` §"Anti-patterns that DISQUALIFY interpretive-latitude excuse" for the canonical list + empirical motivator (reading-log-01 commit b83e39a — tester documented the bug they were working around in a code comment).
 
+### Type-error-fix-recipe (bug-125 — spot-patch, do NOT re-author)
+
+When the reviewer rejects on a TypeScript / type-system error in a TEST FILE you authored (e.g. `apps/web/playwright/*.test.ts`, `apps/api/src/**/*.test.ts`), the dispatch envelope you receive on retry includes:
+
+```
+retryScope: "type-annotation-spot-patch"
+failingFile: <path>
+failingLines: <lineNumbers>
+tsError: <verbatim TS error code + message>
+```
+
+When that envelope shape is present, your job is **NOT** to re-author the failing test file from scratch — it's to find the smallest possible patch that clears the TS error while preserving every existing test name + body. Recipe:
+
+1. **`Read` the failing file** at the named lines. Identify the offending type annotation or expression.
+2. **`Edit` (NOT `Write`) the file.** Apply the minimum-viable patch — typically a one-character or one-token change (e.g. `[string]` → `string[]`, `Promise<T>` → `Promise<T | null>`, missing generic parameter, etc.). Preserve everything else byte-for-byte.
+3. **Re-run typecheck**: `pnpm typecheck` (or the stack's equivalent). Confirm the original TS error is gone.
+4. **Re-run the affected test**: `pnpm vitest run <file>` (or stack equivalent). Confirm no regression.
+
+**Hard prohibition**: do NOT use `Write` on the failing file. `Write` overwrites the whole file and risks re-introducing the same type mistake the previous attempt made. `Edit` with a precise `old_string` / `new_string` is the contract.
+
+**Empirical motivator (bug-125, gotribe-event-calendar 2026-05-18)**: `feat-event-detail`'s reviewer reported "production code passes all 4 review dimensions" but blocked merge on TS2769 in `apps/web/playwright/global-setup.test.ts:84,169` — the destructure annotation `([url]: [string])` used a tuple shape when the mock-args contract is `string[]`. The retry-target was `tester`. Two retry attempts re-authored the file without fixing the annotation; feature failed → manual recovery merged the branch + applied a 1-character patch (`[string]` → `string[]`) in under 60s. This recipe + the orchestrator's enriched envelope close that gap.
+
 ## Narrow scope — what you DO NOT do
 
 - **Do NOT author happy-path unit tests.** Builders wrote those alongside their implementation (feat-004). Writing duplicates wastes tokens and creates test-authoring collision — which file is the canonical-success-case test? Always the builder's sibling `.test.{ts,tsx,py}`.

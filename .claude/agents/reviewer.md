@@ -120,17 +120,47 @@ Emit `ReviewerOutput` per `@repo/orchestrator-contracts`:
   },
   "overallVerdict": "approved" | "needs-revision" | "blocked",
   "issuesFound": [...],
-  "retryTargets": [{ "agent": "...", "taskIds": [...] }],
+  "retryTargets": [{ "agent": "...", "taskIds": [...], "scope": "...", "files": [...], "errorContext": "..." }],
   "toolsUsed": [<every grep/tool command you ran>],
   "headSha": null (usual — you didn't commit) | <sha>,
   "warnings": [...]
 }
 ```
 
+**`retryTargets[]` shape (bug-125 enrichment).** The orchestrator's dispatch template branches on the optional `scope` field to pick the right retry envelope. Required fields per entry:
+
+- `agent` (required) — `backend-builder` | `web-frontend-builder` | `mobile-frontend-builder` | `tester` | `security`
+- `taskIds[]` (required) — the task IDs that need re-doing
+- `scope` (optional but STRONGLY RECOMMENDED when applicable) — one of:
+  - `type-annotation-spot-patch` — TS/TypeScript error in a test file the named agent authored. **MUST** also populate `files[]` with `path:line[,line]` strings and `errorContext` with the verbatim compiler error. The dispatch template emits a spot-patch envelope steering toward `Edit` over `Write`; see tester.md §Type-error-fix-recipe (bug-125).
+  - `production-logic-fix` — production code defect; standard re-author envelope.
+  - `test-rewrite` — test-authoring noise (interpretive-latitude case); tester re-authors normally.
+  - `merge-conflict` — legacy lockfile / source contention recovery; preserved for bug-012.
+- `files[]` (optional) — array of `path` or `path:line` or `path:line1,line2` strings naming exact failing locations. Required when `scope === "type-annotation-spot-patch"`.
+- `errorContext` (optional) — verbatim compiler / test-runner error message, max 500 chars. Surfaces to the retry agent inside its dispatch envelope.
+
+**Example — bug-125-class retry on a tester-authored TS error:**
+
+```json
+{
+  "retryTargets": [
+    {
+      "agent": "tester",
+      "taskIds": ["event-detail-tests"],
+      "scope": "type-annotation-spot-patch",
+      "files": ["apps/web/playwright/global-setup.test.ts:84,169"],
+      "errorContext": "TS2769: ([url]: [string]) — argument of type tuple is not assignable to (...args: string[]) — destructure must be string[]"
+    }
+  ]
+}
+```
+
+When `scope` is omitted, orchestrator falls back to the legacy generic-retry envelope (pre-bug-125 behavior — kept for backward compatibility on legacy reviewer outputs).
+
 Orchestrator validates via `ReviewerOutput` Zod before:
 
 - `approved` → invoking git-agent `close-feature` to merge the feature
-- `needs-revision` → routing to the named builder(s) per refactor-004 per-task retry ladder (max 3)
+- `needs-revision` → routing to the named builder(s) per refactor-004 per-task retry ladder (max 3); the dispatch envelope branches on `retryTargets[].scope` per the table above
 - `blocked` → halting the feature at `status: "failed"` in tasks.yaml + surfacing to human
 
 ## Merge-conflict resolution (bug-012 — when invoked with `retryContext.taskId` starting `merge-conflict-`)
