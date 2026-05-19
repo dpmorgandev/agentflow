@@ -35,6 +35,35 @@ export const GenuineProductBug = z.object({
 });
 export type GenuineProductBug = z.infer<typeof GenuineProductBug>;
 
+/**
+ * bug-133 (2026-05-19) — advisory channel for tester intuitions that go
+ * BEYOND what the brief asked for. Unlike genuineProductBugs (which routes
+ * back to the builder + burns retry budget), enrichmentSuggestion[] entries
+ * are surfaced to the reviewer as soft recommendations: "the tester noticed
+ * X but the brief is silent on X; consider whether X is worth a follow-up
+ * plan."
+ *
+ * When to use enrichmentSuggestion[] vs genuineProductBugs[]:
+ *   - brief is SILENT on the behavior + you think a defensive guard would
+ *     be nice → enrichmentSuggestion[] (advisory)
+ *   - brief explicitly REQUIRES the behavior + the builder didn't ship it
+ *     → genuineProductBugs[] (blocks; routes to builder via bug-121)
+ *   - brief explicitly SCOPES OUT the runtime/capability (e.g.
+ *     "Production — NOT deployed") → don't write the test at all; the
+ *     tester-diff-audit will reject it as a brief-scoped-out-enrichment
+ *     violation per bug-133.
+ *
+ * See `.claude/rules/testing-policy.md §"Spec-enrichment scope-out"` for
+ * the full policy + investigate-035 for the empirical motivator.
+ */
+export const EnrichmentSuggestion = z.object({
+  testFile: z.string().min(1),
+  testName: z.string().min(1),
+  summary: z.string().min(1),
+  rationale: z.string().min(1),
+});
+export type EnrichmentSuggestion = z.infer<typeof EnrichmentSuggestion>;
+
 /** Coverage + pass/fail for the full suite run (builder tests + tester tests). */
 export const FullSuiteRun = z.object({
   total: z.number().int().nonnegative(),
@@ -70,6 +99,13 @@ export const TesterOutput = z.object({
   policyCheck: z.enum(["pass", "fail", "blocked"]),
   /** Routed back to last-writing builder for retry. Empty when tester found no real bugs. */
   genuineProductBugs: z.array(GenuineProductBug).default([]),
+  /**
+   * bug-133: advisory enrichment suggestions surfaced to the reviewer.
+   * Does NOT route back to the builder. Does NOT burn the retry budget.
+   * Use this when the brief is silent on a behavior + you think a
+   * defensive guard would be valuable. See `EnrichmentSuggestion` doc.
+   */
+  enrichmentSuggestion: z.array(EnrichmentSuggestion).default([]),
   /** HEAD sha after the tester's test-only commits. null if no commits. */
   headSha: z
     .string()

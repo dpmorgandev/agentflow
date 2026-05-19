@@ -212,6 +212,71 @@ was empty (test passed, no product fix).
 - `plans/active/investigate-023-tester-prefers-spec-fixes-over-flagging-product-bugs.md` — the investigation that surfaced the 6-anti-pattern checklist
 - `orchestrator/src/tester-diff-audit.ts` (M-D) — mechanical post-tester audit that detects + rejects these anti-patterns
 
+## Spec-enrichment scope-out — CONSTRAINT (bug-133)
+
+**Tester must NOT write tests for behavior the project's `brief.md` explicitly scopes OUT.** This is a hard constraint, not guidance. It is the **inverse** of the 6 anti-patterns in §"Genuine product bug — CONSTRAINT (bug-024)": those detect masking a real bug by reshaping a test; this detects _creating_ an unreal requirement by writing a test for a scenario the brief never asked for.
+
+### Why a constraint, not a guideline
+
+Empirical evidence from `gotribe-auth-signup` feat-email-stub (2026-05-18): tester wrote 2 tests asserting `createEmailProvider()` throws when `NODE_ENV=production && !RESEND_API_KEY`, but `brief.md:131` explicitly said **"Production — NOT deployed. This is a curriculum slice; the deployment pipeline exists for completeness… no production hosting is provisioned."** The contested tests burned the tester's 2-retry budget. Backend-builder refused to add the unspecified prod-fail-fast guard (correctly — the brief doesn't ask for it). Feature marked `failed`; 3 downstream P0 features cascade-aborted; ~3 hours of orchestrator wall-clock + operator triage wasted.
+
+The hybrid-TDD model deliberately encourages the tester to write edge-case tests beyond what the builder authored (per §"Who authors what"). That latitude has an unstated boundary the rule didn't capture: when the brief _explicitly scopes a runtime / capability OUT_, edge-case authoring for that runtime is no longer edge-case-of-spec — it's spec-invention.
+
+### Two cases the tester must distinguish
+
+| Case                 | What the brief says                                                                 | What the tester does                                                                                                                                               |
+| -------------------- | ----------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **Brief-scoped-out** | Brief explicitly excludes the runtime/capability (e.g. "Production — NOT deployed") | Do NOT write the test. Mechanical audit (`tester-diff-audit.ts`) rejects the dispatch as a `brief-scoped-out-enrichment` violation.                                |
+| **Brief-silent**     | Brief doesn't mention the behavior at all                                           | If the defensive guard feels valuable, populate `TesterOutput.enrichmentSuggestion[]` (advisory; surfaces to reviewer; does NOT route to builder; does NOT block). |
+| **Brief-required**   | Brief explicitly requires the behavior + the builder didn't ship it                 | Write the test + populate `TesterOutput.genuineProductBugs[]` (routes to builder via bug-121; burns retry budget; blocks if not flagged).                          |
+
+### What counts as brief-scoped-out
+
+The `tester-diff-audit.ts` `detectBriefScopedOutEnrichment()` heuristic v1 matches ANY of these phrases in `brief.md` (case-insensitive):
+
+- `Production — NOT deployed`
+- `Production [is/are] NOT deployed`
+- `--- production scope: deferred ---`
+- `Production[…] out of scope`
+
+…paired with an added test line matching:
+
+- `process.env.NODE_ENV = "production"`
+- `process.env["NODE_ENV"] = "production"`
+
+The detector fires ONLY when BOTH conditions hold. Future versions extend the regex tables for other scope-out classes (mobile-only / web-only / deferred-capability).
+
+For projects that want structured opt-in beyond prose grep, future PMs may add `scopedOut[]: [{summary, source, reason}]` to `docs/brief-capabilities.json` (proposed v2; not required for v1).
+
+### Required tester behavior
+
+When you're considering writing an edge-case test that exercises behavior the builder didn't ship:
+
+1. **Read `brief.md` first.** Search for the runtime / capability your test would target. Match against the scope-out phrases above.
+2. **If brief-scoped-out** → don't write the test. If you genuinely believe the brief is wrong, escalate via `/plan-investigation` — don't smuggle the requirement in via a test.
+3. **If brief-silent + you still want to flag** → populate `enrichmentSuggestion[]` instead. The reviewer sees it; the builder doesn't get re-dispatched.
+4. **If brief-required + builder missed it** → write the test + populate `genuineProductBugs[]`. Standard bug-121 routing applies.
+
+### What `detectBriefScopedOutEnrichment` does on violation
+
+(Reference: `orchestrator/src/tester-diff-audit.ts` — sibling pass to the 6 investigate-023 anti-pattern detectors.)
+
+1. Reads `brief.md` from the worktree root (best-effort; missing brief silently disables the detector).
+2. If `brief.md` matches a scope-out phrase AND the tester's diff exercises that scope, emits a `BriefScopedOutEnrichment` `AuditViolation` (per file, per line).
+3. Returned in `result.blocking[]` when the tester did NOT populate `genuineProductBugs[]` (signals the tester didn't acknowledge a real bug).
+4. The orchestrator's `injectAuditViolations()` stamps the violation onto every task's `errors[]` entry; the dispatch is marked failed; the standard tester retry ladder fires.
+5. The next dispatch's pre-loaded context surfaces the violation list verbatim, so the tester sees WHY its prior attempt was rejected.
+
+### Cross-references
+
+- `plans/active/bug-133-tester-spec-enrichment-scope-out.md` — the bug plan that introduced this policy.
+- `plans/active/investigate-035-tester-enrich-dispatch-logs.md` — the parent investigation (Q1 = this rule + Q2 = bug-132 dispatch transcripts).
+- `plans/active/investigate-023-tester-prefers-spec-fixes-over-flagging-product-bugs.md` — the parallel investigation for the INVERSE class (tester masks bugs by reshaping tests).
+- `.claude/agents/tester.md` §Brief scope-out — primary enforcement surface (system prompt).
+- `.claude/skills/tester/SKILL.md` §Brief scope-out — skill-driven dispatch context mirror.
+- `orchestrator/src/tester-diff-audit.ts::detectBriefScopedOutEnrichment` — the mechanical detector.
+- `packages/orchestrator-contracts/src/tester.ts::EnrichmentSuggestion` + `TesterOutput.enrichmentSuggestion` — the advisory channel schema.
+
 ## E2E data-seeding strategy (feat-038 Phase 0)
 
 E2E tests need data to exist in the system before they can assert on UI states (e.g. "the archive button only appears when ≥1 card is in the Done column"). The strategy is **stack-determined by the project's persistence layer**, not a one-size-fits-all global choice.

@@ -43,6 +43,29 @@ The tester writes test files only. This mirrors `.claude/agents/tester.md` §Har
 
 Empirical motivation: see `plans/archive/bug-024-tester-modifies-source.md` — a tester that ignored the constraint hit the 20-min wall-clock abort 2× in a row, lost 1 of 8 features in a Mode B run, and burned ~$5 in fix-don't-flag overreach.
 
+## Brief scope-out — HARD CONSTRAINT (bug-133)
+
+Mirror of `.claude/agents/tester.md` §"Brief scope-out — HARD CONSTRAINT" + `.claude/rules/testing-policy.md` §"Spec-enrichment scope-out — CONSTRAINT (bug-133)". Do NOT write tests for behavior the project's `brief.md` explicitly scopes OUT. This is the **inverse** of bug-024's anti-patterns: those detect masking a real bug by reshaping a test; this detects creating an unreal requirement by writing a test for a runtime the brief never asked you to cover.
+
+**Required step in every dispatch**: before authoring an edge-case test that exercises a runtime or capability the builder didn't ship, read `brief.md` at the worktree root. If it contains any of these phrases (case-insensitive):
+
+- `Production — NOT deployed`
+- `Production [is/are] NOT deployed`
+- `--- production scope: deferred ---`
+- `Production[…] out of scope`
+
+…AND your test sets `process.env.NODE_ENV = "production"` (or otherwise exercises the scoped-out runtime), the mechanical post-tester audit (`orchestrator/src/tester-diff-audit.ts::detectBriefScopedOutEnrichment`) will reject your dispatch as a `brief-scoped-out-enrichment` violation.
+
+**Three cases**:
+
+| brief.md state                            | tester action                                                                                                          |
+| ----------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| Explicitly OUT (matches scope-out phrase) | Don't write the test. Escalate via `/plan-investigation` if you believe the brief is wrong.                            |
+| Silent (brief doesn't mention either way) | Use `TesterOutput.enrichmentSuggestion[]` (advisory; surfaces to reviewer; does NOT route to builder; does NOT block). |
+| Explicitly REQUIRED + builder missed it   | Standard path — write the test + populate `genuineProductBugs[]`.                                                      |
+
+**Empirical motivator**: gotribe-auth-signup feat-email-stub (2026-05-18) — tester asserted `createEmailProvider()` throws when `NODE_ENV=production && !RESEND_API_KEY`, but `brief.md:131` said "Production — NOT deployed. This is a curriculum slice". Retry-cap exhausted; 3 downstream features cascade-aborted; ~$3 + 3h wasted. See investigate-035 + bug-133.
+
 ## Steps
 
 ### 1. Argument gate

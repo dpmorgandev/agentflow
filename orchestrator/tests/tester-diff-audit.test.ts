@@ -277,3 +277,162 @@ describe("tester-diff-audit — formatViolations", () => {
     expect(formatViolations([])).toBe("");
   });
 });
+
+// ─── bug-133: brief-scoped-out-enrichment ─────────────────────────────────
+//
+// Empirical case: gotribe-auth-signup feat-email-stub (2026-05-18).
+// brief.md:131 said "Production — NOT deployed"; tester wrote 2 tests
+// asserting createEmailProvider() throws when NODE_ENV=production &&
+// !RESEND_API_KEY. Builder refused; retry-cap exhausted; cascade-abort.
+// This detector fires when the brief scopes a runtime OUT AND the
+// tester's diff exercises that scope-out runtime.
+
+function auditWithBrief(
+  diffText: string,
+  briefContent: string,
+  flagged = false,
+) {
+  return auditTesterDiff({
+    worktreePath: "/tmp/fake",
+    baseRef: "HEAD~1",
+    genuineProductBugsFlagged: flagged,
+    execGitDiff: () => diffText,
+    briefContent,
+  });
+}
+
+describe("tester-diff-audit — pattern 7 (bug-133): brief-scoped-out-enrichment", () => {
+  const PRODUCTION_NOT_DEPLOYED_BRIEF =
+    "## Deployment\n\n- **Production** — NOT deployed. This is a curriculum slice; the deployment pipeline exists for completeness.\n";
+
+  it("flags NODE_ENV=production test when brief contains 'Production — NOT deployed'", () => {
+    const diff = mkDiff(
+      "apps/api/src/lib/email.edge-cases.test.ts",
+      [],
+      [
+        `  test("throws when NODE_ENV=production and RESEND_API_KEY is absent", () => {`,
+        `    process.env.NODE_ENV = "production";`,
+        `    delete process.env.RESEND_API_KEY;`,
+        `    expect(() => createEmailProvider()).toThrow();`,
+        `  });`,
+      ],
+    );
+    const result = auditWithBrief(diff, PRODUCTION_NOT_DEPLOYED_BRIEF);
+    expect(result.violations.length).toBe(1);
+    const v = result.violations[0]!;
+    expect(v.kind).toBe("brief-scoped-out-enrichment");
+    expect(v.file).toBe("apps/api/src/lib/email.edge-cases.test.ts");
+    expect(v.snippet).toContain(`process.env.NODE_ENV = "production"`);
+    expect(v.rationale).toContain("Production");
+    expect(v.rationale).toContain("enrichmentSuggestion");
+    expect(result.blocking.length).toBe(1);
+    expect(result.warnings.length).toBe(0);
+  });
+
+  it("does NOT fire when brief is silent on production (no scope-out phrase)", () => {
+    const silentBrief =
+      "## Deployment\n\n- Deployment via GitHub Actions to Vercel.\n";
+    const diff = mkDiff(
+      "apps/api/src/lib/email.edge-cases.test.ts",
+      [],
+      [`    process.env.NODE_ENV = "production";`],
+    );
+    const result = auditWithBrief(diff, silentBrief);
+    expect(
+      result.violations.filter((v) => v.kind === "brief-scoped-out-enrichment"),
+    ).toEqual([]);
+  });
+
+  it("does NOT fire when brief scopes production out but diff doesn't set NODE_ENV", () => {
+    const diff = mkDiff(
+      "apps/api/src/lib/email.edge-cases.test.ts",
+      [],
+      [
+        `  test("happy path — provider returns stub", () => {`,
+        `    const provider = createEmailProvider();`,
+        `    expect(provider).toBeInstanceOf(StubEmailProvider);`,
+        `  });`,
+      ],
+    );
+    const result = auditWithBrief(diff, PRODUCTION_NOT_DEPLOYED_BRIEF);
+    expect(
+      result.violations.filter((v) => v.kind === "brief-scoped-out-enrichment"),
+    ).toEqual([]);
+  });
+
+  it("does NOT fire when briefContent is unset (back-compat — no false positives in tests that don't supply a brief)", () => {
+    const diff = mkDiff(
+      "apps/api/src/lib/email.edge-cases.test.ts",
+      [],
+      [`    process.env.NODE_ENV = "production";`],
+    );
+    // Call audit() (no briefContent) instead of auditWithBrief.
+    const result = audit(diff);
+    expect(
+      result.violations.filter((v) => v.kind === "brief-scoped-out-enrichment"),
+    ).toEqual([]);
+  });
+
+  it("matches alternate scope-out phrasings (case-insensitive, prose variants)", () => {
+    const diff = mkDiff(
+      "apps/api/src/test.ts",
+      [],
+      [`process.env.NODE_ENV = "production";`],
+    );
+    // 'NOT deployed' (capitalized)
+    expect(
+      auditWithBrief(
+        diff,
+        "Production is NOT deployed for this slice.",
+      ).violations.filter((v) => v.kind === "brief-scoped-out-enrichment")
+        .length,
+    ).toBe(1);
+    // 'out of scope'
+    expect(
+      auditWithBrief(
+        diff,
+        "Production deployment is out of scope for this slice.",
+      ).violations.filter((v) => v.kind === "brief-scoped-out-enrichment")
+        .length,
+    ).toBe(1);
+    // explicit '--- production scope: deferred ---' marker
+    expect(
+      auditWithBrief(
+        diff,
+        "--- production scope: deferred ---",
+      ).violations.filter((v) => v.kind === "brief-scoped-out-enrichment")
+        .length,
+    ).toBe(1);
+  });
+
+  it("downgrades to warning (not block) when tester flagged genuineProductBugs[]", () => {
+    const diff = mkDiff(
+      "apps/api/src/test.ts",
+      [],
+      [`process.env.NODE_ENV = "production";`],
+    );
+    const result = auditWithBrief(
+      diff,
+      PRODUCTION_NOT_DEPLOYED_BRIEF,
+      /* flagged */ true,
+    );
+    expect(result.violations.length).toBe(1);
+    expect(result.blocking.length).toBe(0);
+    expect(result.warnings.length).toBe(1);
+  });
+
+  it("matches both env.NODE_ENV index-access and dot-access patterns", () => {
+    const diffIndex = mkDiff(
+      "apps/api/src/test.ts",
+      [],
+      [`process.env["NODE_ENV"] = "production";`],
+    );
+    expect(
+      auditWithBrief(
+        diffIndex,
+        PRODUCTION_NOT_DEPLOYED_BRIEF,
+      ).violations.filter((v) => v.kind === "brief-scoped-out-enrichment")
+        .length,
+    ).toBe(1);
+  });
+});

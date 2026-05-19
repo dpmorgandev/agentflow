@@ -108,9 +108,11 @@ export interface CreateInvokeAgentConfig {
    * feat-024 Phase B — keepalive gap thresholds.
    *  - `warnMs`: log a warning when no message has arrived for this long
    *  - `abortMs`: abort the SDK query when no message has arrived for this long
-   * Defaults: 90_000 / 600_000 (warnMs / abortMs). Original 300_000 abortMs
-   * (investigate-007 §F4-#2) bumped per bug-123 — too tight for
-   * cold-pnpm-install Bash tool calls on Windows monorepos.
+   * Defaults: 90_000 / 900_000 (warnMs / abortMs). Origins:
+   *  - bug-123 (2026-05-18) bumped abortMs from 300_000 (5min) → 600_000 (10min)
+   *    — too tight for cold-pnpm-install Bash tool calls on Windows monorepos.
+   *  - bug-135 (2026-05-19) bumped 600_000 → 900_000 — 10min still tripped on
+   *    heaviest tester workloads (Strategy-C E2E + coverage + agent_history wrap-up).
    */
   keepaliveWarnMs?: number;
   keepaliveAbortMs?: number;
