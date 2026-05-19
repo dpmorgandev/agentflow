@@ -35,6 +35,9 @@ export const BugSourceSchema = z.enum([
   "perceptual-divergence", // feat-068 vision-LLM perceptual review (Tier 4)
   "walkthrough-divergence", // feat-069 AI walkthrough behavioral review (Tier 5)
   "pm-coverage-omission", // feat-023 brief-coverage gate (rare; usually fails earlier)
+  "reviewer-rejection", // feat-079 Mode B reviewer rejected feature at retry cap;
+  // bridge synthesizes a bug per RetryTarget so /fix-bugs
+  // can dispatch the named builder with the issue context.
 ]);
 export type BugSource = z.infer<typeof BugSourceSchema>;
 
@@ -254,6 +257,56 @@ export const BugWalkthroughContextSchema = z.object({
 export type BugWalkthroughContext = z.infer<typeof BugWalkthroughContextSchema>;
 
 /**
+ * Source-specific context for a reviewer-rejection bug (feat-079).
+ *
+ * Mode B's per-feature `agent_sequence` exhausted the reviewer's retry cap;
+ * the reviewer's structured `RetryTarget` + the `ReviewIssue` that produced
+ * it are preserved here so `/fix-bugs` can dispatch the named builder with
+ * the exact diagnostic context the reviewer emitted.
+ *
+ * The bridge that synthesizes these entries lives in `runFeatureGraph`'s
+ * post-step; one bug per RetryTarget. Multiple rejected features each emit
+ * their own set.
+ */
+export const BugReviewerContextSchema = z.object({
+  /** Feature whose reviewer pass produced the rejection. */
+  featureId: z.string().min(1),
+  /**
+   * The agent the reviewer named in `retryTarget.agent` (e.g. `backend-builder`,
+   * `web-frontend-builder`). The fix-loop's dispatch envelope uses this as the
+   * primary builder.
+   */
+  retryAgent: z.enum([
+    "backend-builder",
+    "web-frontend-builder",
+    "mobile-frontend-builder",
+    "tester",
+    "architect",
+    "pm",
+  ]),
+  /** Task IDs from tasks.yaml the reviewer flagged. */
+  taskIds: z.array(z.string()).default([]),
+  /** Review dimension that fired (architecture, security, ...). */
+  dimension: z.string().min(1),
+  /**
+   * Reviewer's verbatim message. The bug-body uses this as the primary
+   * diagnostic; the bug-fixer reads it for "expected vs actual" guidance.
+   */
+  message: z.string().min(1),
+  /** Specific file the reviewer named (relative to project root). */
+  filePath: z.string().min(1),
+  /** Line number if the reviewer pinpointed one. */
+  line: z.number().int().positive().optional(),
+  /** Playbook section reference (e.g. "§2.5 rate-limiting"). */
+  playbookSection: z.string().optional(),
+  /** Scope hint (type-annotation-spot-patch / production-logic-fix / etc.). */
+  scope: z.string().optional(),
+  /** Error context the reviewer captured (verbatim TS / runtime / test output). */
+  errorContext: z.string().optional(),
+});
+export type BugReviewerContext = z.infer<typeof BugReviewerContextSchema>;
+
+/**
  * One bug entry. `iteration` records when the verifier first detected it;
  * `attempts` is the per-bug attempt counter the loop respects. Either
  * `flow` or `orphan` is populated (matching `source`); the other is
@@ -271,7 +324,7 @@ export const BugEntrySchema = z.object({
   id: z
     .string()
     .regex(
-      /^bug-(flow|orphan|coverage|runtime|compile|parity|perceptual|walkthrough)-[a-z0-9-]+$/,
+      /^bug-(flow|orphan|coverage|runtime|compile|parity|perceptual|walkthrough|reviewer)-[a-z0-9-]+$/,
     ),
   iteration: z.number().int().min(1),
   source: BugSourceSchema,
@@ -296,6 +349,12 @@ export const BugEntrySchema = z.object({
   // agent's output so the bug-fixer can locate screenshots / network /
   // console logs without re-running the walkthrough.
   walkthrough: BugWalkthroughContextSchema.optional(),
+  // feat-079 (2026-05-19) — Mode B reviewer rejection bridged from a
+  // feature's failed agent_sequence. Present iff `source ===
+  // "reviewer-rejection"`. Carries the reviewer's diagnostic + retryTarget
+  // so the fix-loop dispatches the named builder with the exact context
+  // the reviewer surfaced.
+  reviewer: BugReviewerContextSchema.optional(),
 
   // Correlation (set when verifier matches a flow failure to an orphan)
   correlatedOrphanPath: z.string().nullable().default(null),
@@ -408,6 +467,13 @@ export function defaultAgentSequenceForSource(
     case "perceptual-divergence":
     case "walkthrough-divergence":
     case "pm-coverage-omission":
+      return ["web-frontend-builder", "tester", "reviewer"] as const;
+    // feat-079 — reviewer-rejection bugs name a specific builder via
+    // `reviewer.retryAgent`. The caller (file-bug-plan.mjs) inspects
+    // BugEntry.reviewer.retryAgent + overrides this default. The fallback
+    // here is the standard 3-agent shape used when the reviewer.retryAgent
+    // is unset (defensive — should not happen in normal flow).
+    case "reviewer-rejection":
       return ["web-frontend-builder", "tester", "reviewer"] as const;
   }
 }

@@ -1521,8 +1521,14 @@ function bugPriorityComparator(a: BugEntry, b: BugEntry): number {
     "visual-parity": 3, // feat-028 — DOM-skeleton / computed-style mismatch
     "perceptual-divergence": 4, // feat-068 — vision-LLM finding (post-parity)
     "walkthrough-divergence": 5, // feat-069 — behavioral finding (post-perceptual)
-    "flow-execution-failure": 6,
-    "pm-coverage-omission": 7,
+    // feat-079 (2026-05-19) — reviewer-rejection bugs name a specific
+    // file:line fix-site. They're earlier-stage than flow-execution-failure
+    // (which sits at integration boundary) but later than the cascade-roots
+    // since the named feature already merged with the gap. Fix early so
+    // downstream flow tests see the corrected behavior.
+    "reviewer-rejection": 6,
+    "flow-execution-failure": 7,
+    "pm-coverage-omission": 8,
   };
   return sourceOrder[a.source] - sourceOrder[b.source];
 }
