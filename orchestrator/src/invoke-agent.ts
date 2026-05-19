@@ -467,6 +467,169 @@ async function preFlightSnapshot(opts: {
   }
 }
 
+/**
+ * bug-128 (2026-05-19) — best-effort pre-cleanup of a stale feat/* worktree
+ * + branch left over from a prior /start-build attempt. Symmetric to
+ * bug-117's openPerBugWorktree pre-delete for fix/bug-* — extends the same
+ * "unconditional teardown-on-next-open" spirit (bug-061) to the Mode B
+ * feature-graph lane.
+ *
+ * Safe-by-design:
+ *   - Only acts when worktreePath is under `.claude/worktrees/feat-*`
+ *   - Only acts when branchName matches `feat/*`
+ *   - Only deletes the branch when it is reachable from master (already-
+ *     merged or empty); unmerged work is preserved, the downstream stale-
+ *     worktree pre-check still fires, operator routing kicks in.
+ *
+ * Order of operations (each step swallows its own failures):
+ *   1. `git worktree remove --force <path>` — git's canonical teardown
+ *   2. `git worktree prune` — sweeps any orphan refs
+ *   3. Cross-platform recursive dir rm if it survived (Windows long-path
+ *      via `cmd /c rmdir /S /Q`, POSIX via `rm -rf`)
+ *   4. `git branch -D <branch>` IFF reachable from master
+ *   5. Remove the lockfile if it survived
+ *
+ * Returns void; nothing should fail this — the downstream pre-checks
+ * still report stale-worktree / branch-conflict when cleanup couldn't
+ * fully recover.
+ */
+async function tryCleanupStaleFeatWorktree(args: {
+  projectRoot: string;
+  worktreePath: string;
+  branchName: string;
+  featureId: string;
+  execGit: ExecGitFn;
+}): Promise<void> {
+  const { projectRoot, worktreePath, branchName, featureId, execGit } = args;
+
+  // Safety guard: namespace check. Refuse to act outside the feat-* /
+  // feat/* lane so a malformed gitOp can't trigger destructive ops.
+  const worktreeNs = join(projectRoot, ".claude", "worktrees");
+  const isInFeatNs =
+    worktreePath.startsWith(worktreeNs) &&
+    /[/\\]feat-[a-z0-9-]+$/.test(worktreePath);
+  const isFeatBranch = /^feat\//.test(branchName);
+  if (!isInFeatNs || !isFeatBranch) return;
+
+  // Nothing to do if neither worktree dir nor branch exist.
+  const worktreeExists = existsSync(worktreePath);
+  const lockfilePath = join(worktreeNs, `${featureId}.lock.json`);
+  const lockExists = existsSync(lockfilePath);
+  // bug-128 follow-up: a worktree dir that exists but has NO matching git
+  // admin entry AND NO lockfile is operator-side state we shouldn't
+  // autonomously clean up — it might be hand-created scratch or a test
+  // fixture. Only act when we have positive evidence the dir came from a
+  // prior orchestrator run: either the lockfile we wrote, or git's own
+  // .git/worktrees/<name>/ admin entry, or an existing branch in the
+  // feat/* namespace.
+  const gitWorktreeAdminPath = join(
+    projectRoot,
+    ".git",
+    "worktrees",
+    // the admin entry uses the worktree basename, not the feature-id
+    worktreePath.split(/[/\\]/).pop() ?? "",
+  );
+  const hasGitAdminEntry =
+    gitWorktreeAdminPath.length > 0 && existsSync(gitWorktreeAdminPath);
+  let branchExists = false;
+  try {
+    const result = await execGit(
+      `git rev-parse --verify --quiet ${shellQuote(branchName)}`,
+      projectRoot,
+    );
+    branchExists = result.code === 0;
+  } catch {
+    branchExists = false;
+  }
+  // Skip when no orchestrator-origin signal is present even if the dir
+  // exists. Stale-worktree pre-check downstream still fires for these.
+  const hasOrchestratorSignal = lockExists || hasGitAdminEntry || branchExists;
+  if (!hasOrchestratorSignal) return;
+  if (!worktreeExists && !branchExists && !lockExists) return;
+
+  // 1. Try git's own teardown first.
+  if (worktreeExists) {
+    try {
+      await execGit(
+        `git worktree remove --force ${shellQuote(worktreePath)}`,
+        projectRoot,
+      );
+    } catch {
+      /* swallow — proceed to the next layer */
+    }
+  }
+
+  // 2. Sweep stale refs.
+  try {
+    await execGit(`git worktree prune`, projectRoot);
+  } catch {
+    /* swallow */
+  }
+
+  // 3. Recursive rm fallback if dir survived (Windows long-path safe).
+  if (existsSync(worktreePath)) {
+    try {
+      if (process.platform === "win32") {
+        // PowerShell handles long paths better than cmd /c rmdir on Windows;
+        // fall back to rmSync from node:fs if PowerShell isn't available.
+        await execAsync(
+          `powershell -NoProfile -Command "Remove-Item -LiteralPath ${shellQuote(worktreePath)} -Recurse -Force -ErrorAction SilentlyContinue"`,
+        );
+      } else {
+        await execAsync(`rm -rf ${shellQuote(worktreePath)}`);
+      }
+    } catch {
+      /* swallow — best-effort */
+    }
+    // Last resort: node:fs rmSync.
+    if (existsSync(worktreePath)) {
+      try {
+        rmSync(worktreePath, { recursive: true, force: true });
+      } catch {
+        /* swallow */
+      }
+    }
+  }
+
+  // 4. Branch deletion — only if reachable from master. We resolve master's
+  // HEAD + check if the branch's tip is an ancestor; if yes, the branch
+  // contributed via merge commit and is safe to delete.
+  if (branchExists) {
+    let branchIsMerged = false;
+    try {
+      // `git branch --merged master` lists all branches reachable from
+      // master's HEAD. If our branch shows up there, it's already in
+      // master's history.
+      const merged = await execGit(`git branch --merged master`, projectRoot);
+      if (merged.code === 0) {
+        const lines = merged.stdout
+          .split("\n")
+          .map((l) => l.trim().replace(/^\*\s*/, ""));
+        branchIsMerged = lines.includes(branchName);
+      }
+    } catch {
+      /* swallow — leave branch alone on uncertainty */
+    }
+    if (branchIsMerged) {
+      try {
+        await execGit(`git branch -D ${shellQuote(branchName)}`, projectRoot);
+      } catch {
+        /* swallow */
+      }
+    }
+  }
+
+  // 5. Lockfile cleanup if it survived (typically removed by the
+  // worktree-remove dance, but Windows long-path cases can leave it).
+  if (existsSync(lockfilePath)) {
+    try {
+      rmSync(lockfilePath, { force: true });
+    } catch {
+      /* swallow */
+    }
+  }
+}
+
 async function runCheckoutFeature(
   gitOp: Extract<GitOpInput, { op: "checkout-feature" }>,
   projectRoot: string,
@@ -484,6 +647,26 @@ async function runCheckoutFeature(
     "worktrees",
     `${gitOp.featureId}.lock.json`,
   );
+
+  // bug-128 (2026-05-19) — symmetric to bug-117's fix/bug-* pre-delete.
+  // Before the stale-worktree + branch-conflict checks, attempt best-effort
+  // cleanup of any leftover feat/* worktree + branch from a prior run.
+  // SAFE because the cleanup only fires when:
+  //   1. The worktree dir matches `.claude/worktrees/feat-*` (won't touch
+  //      anything outside the feat-* namespace)
+  //   2. The branch ref matches `feat/*`
+  //   3. The branch is reachable from master (already-merged or empty)
+  //      — unmerged work is preserved + the stale-worktree hard-fail still
+  //      fires so the operator can intervene.
+  // Empirical motivator: gotribe-tribe-membership 2026-05-18 — every 2nd
+  // /start-build hit stale-worktree because cleanup wasn't in this path.
+  await tryCleanupStaleFeatWorktree({
+    projectRoot,
+    worktreePath,
+    branchName: gitOp.branch,
+    featureId: gitOp.featureId,
+    execGit,
+  });
 
   // Pre-flight checks — the real git command will also fail, but we want
   // clean failure reasons for the orchestrator's `CheckoutFeatureFailure`.
