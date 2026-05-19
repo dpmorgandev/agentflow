@@ -293,6 +293,15 @@ export interface FeatureGraphContext {
    */
   runVerifyOnPartialFailure?: boolean;
   /**
+   * feat-080 (2026-05-19) — bypass the git-history merged-feature prescan.
+   * When set, the orchestrator re-attempts every feature in tasks.features
+   * even if a `merge feat/<id>` commit is already on master. Used to
+   * verify re-buildability (operator's deliberate "rebuild from scratch"
+   * choice). Default undefined / false → prescan fires + already-merged
+   * features land in `completed[]` without re-dispatch.
+   */
+  rebuildMerged?: boolean;
+  /**
    * feat-024 Phase A — progress checkpoint tracker. Default: a real
    * tracker that writes `feature-graph-progress.json` on every state
    * transition (dispatch / agent boundary / merge / fail / abort) so
@@ -2204,6 +2213,82 @@ async function bridgeReviewerRejectionsToBugsYaml(args: {
   return filed;
 }
 
+/**
+ * feat-080 (2026-05-19) — git-history prescan. Returns the set of feature
+ * IDs whose merge commit is already on master's first-parent ancestry, so
+ * the topological walk can skip them.
+ *
+ * Mechanism: `git log --first-parent master --pretty=%s --since="60 days ago"`
+ * + regex against the canonical merge-commit subjects the orchestrator
+ * emits (`merge feat/<branch-id>` from git-agent close-feature, plus the
+ * legacy `merge feat/feat-<id>` shape).
+ *
+ * Why: when /start-build is re-invoked WITHOUT --pipeline-run-id (fresh
+ * dispatch path) after a partial-fail + operator manual fix + merge, the
+ * orchestrator's fresh-dispatch logic treats every feature as never-seen.
+ * It calls checkout-feature for already-merged features, hits stale-
+ * worktree (bug-128) or branch-conflict, and cascade-fails the whole
+ * graph. The prescan closes that gap by consulting git history before
+ * the topological walk — features whose merge is already in master's
+ * history land in `completed[]` directly, no checkout-feature, no
+ * agent dispatch.
+ *
+ * Returns: Set<string> of feature IDs found in master's merge history.
+ * Empty Set on any error (defensive — never blocks the build).
+ */
+function findMergedFeaturesInGit(args: {
+  projectRoot: string;
+  featureIds: readonly string[];
+}): Set<string> {
+  const { projectRoot, featureIds } = args;
+  const found = new Set<string>();
+  if (featureIds.length === 0) return found;
+  try {
+    const result = spawnSync(
+      "git",
+      ["log", "--first-parent", "master", "--pretty=%s", "--since=60 days ago"],
+      {
+        cwd: projectRoot,
+        encoding: "utf8",
+        windowsHide: true,
+      },
+    );
+    if (result.status !== 0 || typeof result.stdout !== "string") return found;
+    const idSet = new Set(featureIds);
+    // Each line is a commit subject. Match the canonical close-feature
+    // merge-commit shape: `merge feat/<branch-id>` OR `merge feat/feat-<id>`.
+    // Also match operator-style manual merges like
+    // `merge feat/<id> (manual conflict resolution: ...)`.
+    const reBranchOnly = /^\s*merge\s+feat\/([a-z0-9][a-z0-9-]*)/i;
+    for (const line of result.stdout.split("\n")) {
+      const m = line.match(reBranchOnly);
+      if (!m) continue;
+      const branchId = m[1];
+      if (!branchId) continue;
+      // The merge subject's branch slug typically drops the `feat-` prefix
+      // (e.g. `merge feat/data-layer` whose feature-id is `feat-data-layer`).
+      // Try both with + without the prefix; fall back to checking if any
+      // configured feature-id ends with the branch slug.
+      const candidates = [
+        `feat-${branchId}`,
+        branchId,
+        // legacy double-prefix shape: `merge feat/feat-X` whose tasks.yaml
+        // featureId is `feat-X`
+        branchId.replace(/^feat-/, "feat-"),
+      ];
+      for (const candidate of candidates) {
+        if (idSet.has(candidate)) {
+          found.add(candidate);
+          break;
+        }
+      }
+    }
+  } catch {
+    /* swallow — defensive; prescan is a best-effort optimization */
+  }
+  return found;
+}
+
 function finish(
   featureId: string,
   status: FeatureStatus,
@@ -2321,6 +2406,43 @@ export async function runFeatureGraph(
         taskOutcomes: {},
         abortReason: "carried over from prior run (paused-then-resumed)",
       };
+    }
+  }
+
+  // feat-080 (2026-05-19) — git-history prescan. Find features whose merge
+  // commit is already on master's first-parent ancestry and mark them
+  // complete so the topological walk doesn't re-attempt checkout-feature on
+  // them (which would hit stale-worktree/branch-conflict and cascade-fail).
+  // Empirical motivator: gotribe-tribe-membership 2026-05-18 — re-invoking
+  // /start-build after a partial-fail with manual fix+merge produced
+  // "Features failed: 10" because the fresh-dispatch path didn't consult
+  // git history. Operator opts out via ctx.rebuildMerged === true.
+  if (!ctx.rebuildMerged) {
+    const merged = findMergedFeaturesInGit({
+      projectRoot: ctx.projectRoot,
+      featureIds: features.map((f) => f.id),
+    });
+    let prescanCount = 0;
+    for (const id of merged) {
+      if (!remaining.has(id)) continue; // already handled by seedProgress
+      remaining.delete(id);
+      completed.add(id);
+      featureResults[id] = {
+        featureId: id,
+        status: "completed",
+        durationMs: 0,
+        attempts: 0,
+        totalCostUsd: 0,
+        taskOutcomes: {},
+      };
+      tracker.onFeatureMerged({ featureId: id });
+      prescanCount++;
+    }
+    if (prescanCount > 0) {
+      // eslint-disable-next-line no-console
+      console.error(
+        `[feature-graph] feat-080 prescan: ${prescanCount} feature(s) already merged in master; skipping (operator: pass --rebuild-merged to override)`,
+      );
     }
   }
 
