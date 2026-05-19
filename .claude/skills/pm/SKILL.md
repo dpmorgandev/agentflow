@@ -249,7 +249,10 @@ Algorithm, per feature:
 
    When in doubt, list MORE globs. False positives (over-serializing) cost ~5min of wall-clock per feature; false negatives (under-serializing) cost $5+ per merge conflict.
 
-2. **Detect overlap pairs**. After all features have `affects_files[]`, compute pairwise glob-overlap using minimatch semantics. Two features overlap if any glob in feature A matches a path that any glob in feature B would also match (literal path comparison after expansion is fine for the conservative case).
+2. **Detect overlap pairs (bug-124 enforcement — three-tier check).** After all features have `affects_files[]`, compute pairwise overlap using ALL THREE of these rules. Two features overlap if ANY rule fires:
+   - **Tier 1 — literal-equal.** If any entry in feature A's `affects_files[]` is byte-identical to any entry in feature B's, they overlap. **This rule MUST be checked first and on its own — do not require either side to contain a `*` glob to trigger.** Empirical motivator (bug-124, gotribe-event-calendar 2026-05-17): `feat-tribes-route` + `feat-test-seed-routes` both listed `apps/api/src/server.ts` literally; an overlap-detection that required at least one `*` to expand against would silently miss this, dispatch both in parallel, and hit `CONFLICT (add/add)` at close-feature — costing ~$15.76 of aborted work + cascading 3 dependent features into failure.
+   - **Tier 2 — glob ⇄ glob.** If a glob in feature A and a glob in feature B share any path that BOTH would minimatch (e.g. A=`apps/web/src/**` and B=`apps/web/src/components/**` — A's `**` matches everything under B's path, so they overlap on anything B touches).
+   - **Tier 3 — glob ⇄ literal.** If a glob in feature A minimatches a literal entry in feature B (e.g. A=`apps/api/src/plugins/**` and B=`apps/api/src/plugins/db.ts` — both target the same file).
 
 3. **Auto-add `depends_on`** for overlapping features that aren't already linked:
    - If A and B overlap AND neither `A in B.depends_on` nor `B in A.depends_on`: add `B → depends_on: [..., A]` (sequence the higher-numbered feature on the lower-numbered one — stable + arbitrary)
@@ -257,7 +260,9 @@ Algorithm, per feature:
 
 4. **Skip the auto-serialization** for features with the SAME `affects_files[]` glob if both are already in a wave that the user explicitly approved as parallel-safe (e.g., both touch `apps/web/components/{specific-feature}/**` where the paths are disjoint despite the parent glob). Heuristic: if no SHARED leaf path exists despite the glob match, no overlap. (Most common false-positive source.)
 
-**Example — kanban-webapp**:
+5. **MANDATORY sentinel — `file-affinity-no-overlaps` (bug-124).** If the three-tier check ran across all feature-pairs AND found ZERO overlaps, emit exactly one `tasks.yaml.warnings[]` entry: `file-affinity-no-overlaps: ran 3-tier overlap check across N features × P pairs; no shared files detected`. This turns "no `file-affinity-serialization` warnings present" from an AMBIGUOUS signal ("ran clean OR skipped silently") into a load-bearing CLEAN signal. Absence of BOTH `file-affinity-serialization` AND `file-affinity-no-overlaps` after a PM run is now a hard signal that step 4b was skipped (bug-018 failure mode). The orchestrator's tasks.yaml validator (`scripts/validate-tasks-yaml.mjs`) enforces this: when `features.length >= 2` and neither warning is present, exit non-zero with `affects-files-overlap-check-skipped`.
+
+**Example A — kanban-webapp (modify/modify; Tier 1 literal-equal)**:
 
 ```yaml
 - id: feat-board-core
@@ -271,6 +276,36 @@ Algorithm, per feature:
     - apps/web/src/components/settings/**
     - apps/web/app/settings/page.tsx
   depends_on: [feat-bootstrap, feat-board-core] # ← auto-added because of store/index.ts
+```
+
+**Example B — gotribe-event-calendar (add/add on canonical backend entry; Tier 1 literal-equal; bug-124 empirical)**:
+
+```yaml
+- id: feat-tribes-route
+  affects_files:
+    - apps/api/src/routes/tribes.ts
+    - apps/api/src/middleware/current-tribe.ts
+    - apps/api/src/server.ts # ← shared with test-seed-routes
+- id: feat-test-seed-routes
+  affects_files:
+    - apps/api/src/routes/test-seed.ts
+    - apps/api/src/server.ts # ← shared with tribes-route
+    - apps/api/src/plugins/**
+  depends_on: [feat-db-schema-seed, feat-tribes-route] # ← auto-added because of server.ts
+```
+
+Neither feature exists on master at dispatch time; both backend-builders independently AUTHOR `apps/api/src/server.ts` on disjoint branches. Without the Tier 1 literal-equal serialization, the close-feature merge hits `CONFLICT (add/add)` — which the orchestrator's lockfile-resolver does NOT handle. Empirically: 3 retries → emergency-abort → cascade-failure of dependents.
+
+**Example C — react-next monorepo (Tier 3 glob ⇄ literal)**:
+
+```yaml
+- id: feat-db-plugin
+  affects_files:
+    - apps/api/src/plugins/db.ts # ← matched by feat-plugins's **
+- id: feat-plugins-overhaul
+  affects_files:
+    - apps/api/src/plugins/** # ← matches db.ts
+  depends_on: [feat-db-plugin] # ← auto-added because plugins/** ⊇ plugins/db.ts
 ```
 
 **Limitation**: PM doesn't know the EXACT files agents will touch — it works from task summaries. The heuristic is conservative (over-serializes when uncertain). Phase 3 (architect feature-sliced module structure) is the long-term fix that makes this check a no-op for state modules.

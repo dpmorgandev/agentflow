@@ -12,6 +12,11 @@
  *      b) Same {platform}/{screenId} in ≥2 features → warning (not fail)
  *      c) When docs/screens-manifest.json is present alongside tasks.yaml:
  *         every declared screen MUST match a manifest entry (hard fail)
+ *   5. affects_files overlap-check sentinel (bug-124):
+ *      When features.length >= 2, tasks.yaml.warnings[] MUST contain at
+ *      least one of `file-affinity-serialization:` (overlap detected) or
+ *      `file-affinity-no-overlaps:` (3-tier check ran clean). Absence of
+ *      BOTH is the unambiguous signal that PM SKILL.md §4b was skipped.
  *
  * Usage:
  *   node scripts/validate-tasks-yaml.mjs <path/to/tasks.yaml>
@@ -193,6 +198,35 @@ function dfs(start) {
 
 for (const id of graph.keys()) {
   if (color.get(id) === WHITE) dfs(id);
+}
+
+// Invariant 5 (bug-124): when features.length >= 2, the PM-emitted
+// tasks.yaml.warnings[] MUST contain at least one of:
+//   - `file-affinity-serialization: ...` (at least one overlap was detected
+//     and auto-serialized), OR
+//   - `file-affinity-no-overlaps: ...` (the 3-tier overlap check ran and
+//     reported zero overlaps).
+//
+// Absence of BOTH is the unambiguous signal that PM SKILL.md §4b was skipped
+// — the bug-018 failure mode. Empirical motivator (bug-124, gotribe-event-
+// calendar 2026-05-17): feat-tribes-route + feat-test-seed-routes both listed
+// apps/api/src/server.ts literally in affects_files[], yet no serialization
+// fired and neither warning surfaced. Cascade-failed 4 features, $15.76
+// burned. This invariant turns "no warnings" from AMBIGUOUS into HARD-CLEAN.
+if (Array.isArray(features) && features.length >= 2) {
+  const warnings = Array.isArray(parsed.warnings) ? parsed.warnings : [];
+  const sawSerialization = warnings.some(
+    (w) =>
+      typeof w === "string" && w.startsWith("file-affinity-serialization:"),
+  );
+  const sawNoOverlaps = warnings.some(
+    (w) => typeof w === "string" && w.startsWith("file-affinity-no-overlaps:"),
+  );
+  if (!sawSerialization && !sawNoOverlaps) {
+    invariantErrors.push(
+      `affects-files-overlap-check-skipped: features.length=${features.length} (>=2) but tasks.yaml.warnings[] contains neither a 'file-affinity-serialization:' entry (overlap detected) nor a 'file-affinity-no-overlaps:' sentinel (3-tier check ran clean). PM SKILL.md §4b appears to have been skipped — see bug-124 for the empirical case this guards against`,
+    );
+  }
 }
 
 if (invariantErrors.length > 0) {
