@@ -808,10 +808,39 @@ async function runCheckoutFeature(
   }
   // status === "ok" or "race-loss-clean" → both proceed with worktree add.
 
+  // bug-137 (2026-05-20) — pre-flight branch-existence check. Post-failure
+  // cleanup at close-feature time removes the worktree dir but PRESERVES
+  // the branch (deliberate — branch holds agent commits useful for forensics
+  // + path-(a) salvage). When the operator clears a feature from `failed[]`
+  // and resumes, this code path runs fresh. Without this check,
+  // `git worktree add -b <branch>` would fail with "branch already exists"
+  // → checkout-feature returns branch-conflict → feature marked failed →
+  // downstream cascade-aborts. Empirical case: gotribe-auth-signup feat-
+  // auth-signin 2026-05-20.
+  //
+  // Fix: branch present → reuse via `git worktree add <path> <branch>`
+  // (no -b). Branch absent → create via `-b` as before.
+  let branchExists = false;
   try {
     await execGit(
-      `git worktree add ${shellQuote(worktreePath)} -b ${shellQuote(gitOp.branch)}`,
+      `git rev-parse --verify ${shellQuote(gitOp.branch)}`,
       projectRoot,
+    );
+    branchExists = true;
+  } catch {
+    // exit 1 = branch absent — fresh-checkout path applies.
+    branchExists = false;
+  }
+
+  try {
+    const worktreeAddCmd = branchExists
+      ? `git worktree add ${shellQuote(worktreePath)} ${shellQuote(gitOp.branch)}`
+      : `git worktree add ${shellQuote(worktreePath)} -b ${shellQuote(gitOp.branch)}`;
+    await execGit(worktreeAddCmd, projectRoot);
+    // eslint-disable-next-line no-console
+    console.error(
+      `[runCheckoutFeature] feature ${gitOp.featureId}: ` +
+        `branch ${gitOp.branch} ${branchExists ? "reused (bug-137 path-a salvage)" : "created from HEAD"}`,
     );
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
