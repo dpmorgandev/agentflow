@@ -1,7 +1,7 @@
 ---
 id: bug-137-git-agent-missing-worktree-existing-branch
 type: bug
-status: draft
+status: completed
 author-agent: claude-opus-4-7
 created: 2026-05-20
 updated: 2026-05-20

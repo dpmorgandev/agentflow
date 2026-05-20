@@ -1,7 +1,7 @@
 ---
 id: investigate-037-reviewer-retry-divergence-empirical-corpus
 type: investigation
-status: draft
+status: completed
 author-agent: claude-opus-4-7
 created: 2026-05-20
 updated: 2026-05-20
