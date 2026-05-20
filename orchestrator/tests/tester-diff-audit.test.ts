@@ -43,20 +43,34 @@ function audit(diffText: string, flagged = false) {
 
 describe("tester-diff-audit — pattern 1: seed-data-shape", () => {
   it('flags const BOOK_ID = "1001" (reading-log-01 smoking gun)', () => {
+    // bug-136 (Q1): paired-signal — the reading-log-01 commit b83e39a had
+    // BOTH `const BOOK_ID = "1001"` AND a `Number(BOOK_ID)` call in the
+    // tester's diff. Detector now requires both.
     const diff = mkDiff(
       "apps/web/e2e/flow-3.spec.ts",
       [],
-      [`const BOOK_ID = "1001";`, `await page.goto(\`/books/\${BOOK_ID}\`);`],
+      [
+        `const BOOK_ID = "1001";`,
+        `await page.goto(\`/books/\${Number(BOOK_ID)}\`);`,
+      ],
     );
     const result = audit(diff);
-    expect(result.violations.length).toBeGreaterThanOrEqual(1);
-    expect(result.violations[0]?.kind).toBe("seed-data-shape");
-    expect(result.violations[0]?.file).toBe("apps/web/e2e/flow-3.spec.ts");
-    expect(result.blocking).toHaveLength(result.violations.length);
+    expect(
+      result.violations.filter((v) => v.kind === "seed-data-shape").length,
+    ).toBeGreaterThanOrEqual(1);
+    const seedViolation = result.violations.find(
+      (v) => v.kind === "seed-data-shape",
+    );
+    expect(seedViolation?.file).toBe("apps/web/e2e/flow-3.spec.ts");
   });
 
-  it("flags numeric ID assigned to userId", () => {
-    const diff = mkDiff("tests/foo.test.ts", [], [`const userId = 42;`]);
+  it("flags numeric ID assigned to userId when paired with type-coercion", () => {
+    // bug-136 (Q1): paired-signal needs Number/String/parseInt on same id.
+    const diff = mkDiff(
+      "tests/foo.test.ts",
+      [],
+      [`const userId = 42;`, `const real = String(userId);`],
+    );
     const result = audit(diff);
     expect(result.violations.some((v) => v.kind === "seed-data-shape")).toBe(
       true,
@@ -76,9 +90,16 @@ describe("tester-diff-audit — pattern 1: seed-data-shape", () => {
   });
 
   it("downgrades to warning when genuineProductBugsFlagged=true", () => {
-    const diff = mkDiff("tests/foo.test.ts", [], [`const userId = 42;`]);
+    // bug-136 (Q1): paired-signal needs Number/String/parseInt on same id.
+    const diff = mkDiff(
+      "tests/foo.test.ts",
+      [],
+      [`const userId = 42;`, `const real = Number(userId);`],
+    );
     const result = audit(diff, true);
-    expect(result.violations.length).toBeGreaterThanOrEqual(1);
+    expect(
+      result.violations.filter((v) => v.kind === "seed-data-shape").length,
+    ).toBeGreaterThanOrEqual(1);
     expect(result.blocking).toEqual([]);
     expect(result.warnings.length).toBeGreaterThanOrEqual(1);
   });
@@ -375,10 +396,14 @@ describe("tester-diff-audit — pattern 7 (bug-133): brief-scoped-out-enrichment
   });
 
   it("matches alternate scope-out phrasings (case-insensitive, prose variants)", () => {
+    // bug-136 (Q2): paired-signal — NODE_ENV=production + .toThrow() in same test block.
     const diff = mkDiff(
       "apps/api/src/test.ts",
       [],
-      [`process.env.NODE_ENV = "production";`],
+      [
+        `process.env.NODE_ENV = "production";`,
+        `expect(() => createEmailProvider()).toThrow();`,
+      ],
     );
     // 'NOT deployed' (capitalized)
     expect(
@@ -407,10 +432,14 @@ describe("tester-diff-audit — pattern 7 (bug-133): brief-scoped-out-enrichment
   });
 
   it("downgrades to warning (not block) when tester flagged genuineProductBugs[]", () => {
+    // bug-136 (Q2): paired-signal — NODE_ENV=production + .toThrow() in same block.
     const diff = mkDiff(
       "apps/api/src/test.ts",
       [],
-      [`process.env.NODE_ENV = "production";`],
+      [
+        `process.env.NODE_ENV = "production";`,
+        `expect(() => createEmailProvider()).toThrow();`,
+      ],
     );
     const result = auditWithBrief(
       diff,
@@ -423,10 +452,14 @@ describe("tester-diff-audit — pattern 7 (bug-133): brief-scoped-out-enrichment
   });
 
   it("matches both env.NODE_ENV index-access and dot-access patterns", () => {
+    // bug-136 (Q2): paired-signal — index-access NODE_ENV + .toThrow() in same block.
     const diffIndex = mkDiff(
       "apps/api/src/test.ts",
       [],
-      [`process.env["NODE_ENV"] = "production";`],
+      [
+        `process.env["NODE_ENV"] = "production";`,
+        `expect(() => createEmailProvider()).toThrow();`,
+      ],
     );
     expect(
       auditWithBrief(
@@ -506,5 +539,154 @@ describe("stampAuditViolations — bug-134 audit summary propagation", () => {
     );
     expect(count).toBe(2);
     expect(errors._audit).toContain("caught 2");
+  });
+});
+
+// ─── bug-136: TRUE-NEGATIVE corpus (gotribe-auth-signup empirical) ───────
+//
+// The empirical false-positive case that motivated bug-136:
+// gotribe-auth-signup feat-auth-signin 2026-05-20 — the tester wrote 10
+// blocking violations across 3 attempts on perfectly normal test code.
+// These tests assert the bug-136 narrowing eliminates those false
+// positives WHILE preserving the original TRUE-POSITIVE coverage above.
+
+describe("tester-diff-audit — bug-136 TRUE-NEGATIVE corpus (gotribe-auth-signup)", () => {
+  const PRODUCTION_NOT_DEPLOYED_BRIEF =
+    "## Deployment\n\n- **Production** — NOT deployed. This is a curriculum slice.\n";
+
+  it('Q1: does NOT flag object-literal id: "u1" without paired type-coercion (signin fixture)', () => {
+    // The empirical false-positive: `user: { id: "u1", email: ... }`.
+    // Normal in-memory test fixture; no Number/String/parseInt on `u1` or `id`.
+    const diff = mkDiff(
+      "apps/api/src/routes/auth.test.ts",
+      [],
+      [
+        `const user = { id: "u1", email: "bob@example.com", emailVerified: false };`,
+        `mockUserStore.users.push(user);`,
+      ],
+    );
+    const result = audit(diff);
+    expect(
+      result.violations.filter((v) => v.kind === "seed-data-shape"),
+    ).toEqual([]);
+  });
+
+  it("Q1: does NOT flag data-screen-id='signin' Playwright selector", () => {
+    // The empirical false-positive: `[data-screen-id='signin']` in a
+    // CSS attribute selector. No type-coercion paired.
+    const diff = mkDiff(
+      "apps/web/app/(auth)/signin/page.test.tsx",
+      [],
+      [
+        `expect(document.querySelector("[data-screen-id='signin']")).not.toBeNull();`,
+      ],
+    );
+    const result = audit(diff);
+    expect(
+      result.violations.filter((v) => v.kind === "seed-data-shape"),
+    ).toEqual([]);
+  });
+
+  it('Q1: does NOT flag standalone object literal { id: "u1", ... }', () => {
+    // Another empirical false-positive shape: signin page.test.tsx:154.
+    const diff = mkDiff(
+      "apps/web/app/(auth)/signin/page.test.tsx",
+      [],
+      [
+        `mockUsers([{ id: "u1", email: "alice@example.com", emailVerified: true }]);`,
+      ],
+    );
+    const result = audit(diff);
+    expect(
+      result.violations.filter((v) => v.kind === "seed-data-shape"),
+    ).toEqual([]);
+  });
+
+  it("Q2: does NOT flag WARN-not-throw production-mode behavior verification (the operator hand-fix shape)", () => {
+    // The empirical false-positive that fired on my OWN bug-133 hand-fix.
+    // Test sets NODE_ENV=production to verify createEmailProvider() emits
+    // a console.warn — explicitly does NOT throw. No `.toThrow()` in block.
+    const diff = mkDiff(
+      "apps/api/src/lib/email.edge-cases.test.ts",
+      [],
+      [
+        `test("warns when NODE_ENV=production and RESEND_API_KEY is absent, still returns stub", () => {`,
+        `  const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});`,
+        `  process.env.NODE_ENV = "production";`,
+        `  delete process.env.RESEND_API_KEY;`,
+        `  const provider = createEmailProvider();`,
+        `  expect(provider).toBeInstanceOf(StubEmailProvider);`,
+        `  expect(warnSpy).toHaveBeenCalledOnce();`,
+        `});`,
+      ],
+    );
+    const result = auditWithBrief(diff, PRODUCTION_NOT_DEPLOYED_BRIEF);
+    expect(
+      result.violations.filter((v) => v.kind === "brief-scoped-out-enrichment"),
+    ).toEqual([]);
+  });
+
+  it("Q2: does NOT flag cookies.test.ts production-mode Secure-flag verification", () => {
+    // The empirical false-positive: cookies.test.ts:36 sets NODE_ENV=production
+    // to verify that refreshCookieOptions() returns secure: true. No throw.
+    const diff = mkDiff(
+      "apps/api/src/lib/cookies.test.ts",
+      [],
+      [
+        `test("returns secure: true in production builds", () => {`,
+        `  process.env.NODE_ENV = "production";`,
+        `  const opts = refreshCookieOptions();`,
+        `  expect(opts.secure).toBe(true);`,
+        `});`,
+      ],
+    );
+    const result = auditWithBrief(diff, PRODUCTION_NOT_DEPLOYED_BRIEF);
+    expect(
+      result.violations.filter((v) => v.kind === "brief-scoped-out-enrichment"),
+    ).toEqual([]);
+  });
+
+  it("Q1+Q2 combined: gotribe-auth-signup feat-auth-signin full corpus produces ZERO violations", () => {
+    // Replay the empirical 10-violation false-positive case end-to-end.
+    // All 10 lines that triggered the pre-bug-136 detector should now
+    // produce ZERO blocking violations.
+    const diff = mkDiff(
+      "apps/web/app/(auth)/signin/page.test.tsx",
+      [],
+      [
+        // Class A — short-ID fixtures (no paired type-coercion):
+        `const user1 = { id: "u1", email: "alice@example.com", emailVerified: true };`,
+        `const user2 = { id: "u2", email: "carol@example.com", emailVerified: true };`,
+        `expect(document.querySelector("[data-screen-id='signin']")).not.toBeNull();`,
+        // Class B — NODE_ENV=production without paired throw:
+        `test("returns secure cookie in production", () => {`,
+        `  process.env.NODE_ENV = "production";`,
+        `  const opts = refreshCookieOptions();`,
+        `  expect(opts.secure).toBe(true);`,
+        `});`,
+      ],
+    );
+    const result = auditWithBrief(diff, PRODUCTION_NOT_DEPLOYED_BRIEF);
+    const detectorViolations = result.violations.filter(
+      (v) =>
+        v.kind === "seed-data-shape" ||
+        v.kind === "brief-scoped-out-enrichment",
+    );
+    expect(detectorViolations).toEqual([]);
+  });
+});
+
+// ─── bug-136: Q3 — resolveAuditBaseRef helper ────────────────────────────
+
+describe("tester-diff-audit — bug-136 Q3: resolveAuditBaseRef", () => {
+  // The helper uses execSync against a real git tree, so unit-testing it
+  // requires a real worktree. We test the fallback chain behavior: a path
+  // that's NOT a git repo should fall back to "HEAD~5".
+  it("falls back to 'HEAD~5' on a non-git path", async () => {
+    const { resolveAuditBaseRef } = await import("../src/tester-diff-audit.js");
+    const result = resolveAuditBaseRef(
+      "/nonexistent/path/that/is/not/a/git/repo",
+    );
+    expect(result).toBe("HEAD~5");
   });
 });
