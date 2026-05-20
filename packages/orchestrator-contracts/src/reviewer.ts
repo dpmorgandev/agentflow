@@ -187,5 +187,21 @@ export const ReviewerOutput = z.object({
     .regex(/^[0-9a-f]{7,40}$/)
     .nullable(),
   warnings: z.array(z.string()).default([]),
+  /**
+   * bug-139 (2026-05-20) — the orchestrator's universal dispatch template
+   * (invoke-agent.ts::buildAgentPrompt) appends a sentineled-JSON example
+   * showing `{ taskOutcomes, errors }`. Adding these fields to
+   * ReviewerOutput as OPTIONAL lets the reviewer emit ONE JSON that
+   * satisfies BOTH translateOutcomes (which needs taskOutcomes to derive
+   * per-task status) AND the bug-109 routing path (which needs the rich
+   * ReviewerOutput fields to extract retryTargets). Without these fields,
+   * the reviewer was structurally forced to emit basic-shape only — leaving
+   * `reviewerOutput` undefined post-parse + the bug-109 routing path dark
+   * since it shipped.
+   */
+  taskOutcomes: z
+    .record(z.string(), z.enum(["completed", "failed"]))
+    .optional(),
+  errors: z.record(z.string(), z.string()).optional(),
 });
 export type ReviewerOutput = z.infer<typeof ReviewerOutput>;
