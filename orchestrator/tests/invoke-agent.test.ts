@@ -223,6 +223,121 @@ describe("invokeAgent — git-agent happy paths", () => {
     expect(typeof lock.createdAt).toBe("string");
   });
 
+  // bug-137 (2026-05-20): when worktree dir is missing but branch survived
+  // (post-failure cleanup pattern), runCheckoutFeature should reuse the
+  // existing branch via `git worktree add <path> <branch>` (no -b) instead
+  // of failing with branch-conflict on `-b <existing-branch>`. Empirical
+  // motivator: gotribe-auth-signup feat-auth-signin 2026-05-20.
+  it("checkout-feature reuses existing branch when present (bug-137 path-(a) salvage)", async () => {
+    const budget = mkBudget();
+    const invokedCommands: string[] = [];
+    const execGit = makeExecGit([
+      { match: /git status --porcelain/, stdout: "" },
+      // bug-137: rev-parse --verify <branch> returns success → branchExists=true
+      {
+        match: /git rev-parse --verify "?feat\/auth"?/,
+        stdout: "abc1234def5678901234567890abcdef12345678\n",
+      },
+      // EXPECT: worktree add WITHOUT -b (reusing existing branch).
+      {
+        match: /git worktree add .* feat\/auth(?!\s*-b)/,
+        stdout: "Preparing worktree\n",
+      },
+    ]);
+    // Wrap execGit to capture the actual commands invoked.
+    const captureExec = (async (cmd: string, cwd: string) => {
+      invokedCommands.push(cmd);
+      return execGit(cmd, cwd);
+    }) as typeof execGit;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (captureExec as any).calls = (execGit as any).calls;
+    const invoke = createInvokeAgent({
+      projectRoot,
+      budget,
+      flags: [],
+      execGit: captureExec,
+    });
+    const result = await invoke({
+      agent: "git-agent",
+      cwd: projectRoot,
+      featureContext,
+      tasks: [],
+      gitOp: {
+        op: "checkout-feature",
+        worktree: "feat-auth",
+        branch: "feat/auth",
+        featureId: "feat-auth",
+      },
+    });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const out = result.gitAgentOutput as any;
+    expect(out.success).toBe(true);
+    expect(out.branch).toBe("feat/auth");
+    // bug-137 assertion: the worktree add command did NOT include the `-b` flag
+    // (reused existing branch instead of creating a new one).
+    const worktreeAddCmd = invokedCommands.find((c) =>
+      c.includes("git worktree add"),
+    );
+    expect(worktreeAddCmd).toBeDefined();
+    expect(worktreeAddCmd).not.toMatch(/-b\s+feat\/auth/);
+    // And the branch-existence probe was actually invoked.
+    expect(
+      invokedCommands.some((c) =>
+        /git rev-parse --verify .*feat\/auth/.test(c),
+      ),
+    ).toBe(true);
+  });
+
+  it("checkout-feature uses -b when branch does NOT exist (fresh-checkout fast path preserved)", async () => {
+    const budget = mkBudget();
+    const invokedCommands: string[] = [];
+    const execGit = makeExecGit([
+      { match: /git status --porcelain/, stdout: "" },
+      // bug-137: rev-parse --verify <branch> THROWS (exit 1) → branchExists=false
+      {
+        match: /git rev-parse --verify "?feat\/auth"?/,
+        throwInstead: new Error("fatal: needed a single revision"),
+      },
+      // EXPECT: worktree add WITH -b (creating new branch from HEAD).
+      {
+        match: /git worktree add .* -b feat\/auth/,
+        stdout: "Preparing worktree\n",
+      },
+    ]);
+    const captureExec = (async (cmd: string, cwd: string) => {
+      invokedCommands.push(cmd);
+      return execGit(cmd, cwd);
+    }) as typeof execGit;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (captureExec as any).calls = (execGit as any).calls;
+    const invoke = createInvokeAgent({
+      projectRoot,
+      budget,
+      flags: [],
+      execGit: captureExec,
+    });
+    const result = await invoke({
+      agent: "git-agent",
+      cwd: projectRoot,
+      featureContext,
+      tasks: [],
+      gitOp: {
+        op: "checkout-feature",
+        worktree: "feat-auth",
+        branch: "feat/auth",
+        featureId: "feat-auth",
+      },
+    });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const out = result.gitAgentOutput as any;
+    expect(out.success).toBe(true);
+    // bug-137 assertion: the worktree add command DID include -b (fresh path).
+    const worktreeAddCmd = invokedCommands.find((c) =>
+      c.includes("git worktree add"),
+    );
+    expect(worktreeAddCmd).toMatch(/-b\s+feat\/auth/);
+  });
+
   it("close-feature (clean merge) returns mergeSha on success", async () => {
     const budget = mkBudget();
     const execGit = makeExecGit([
