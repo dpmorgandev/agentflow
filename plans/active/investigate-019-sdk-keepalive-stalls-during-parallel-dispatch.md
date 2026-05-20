@@ -568,3 +568,146 @@ will determine whether M-E is worth the bootstrap cost).
   `Options.mcpServers: <filtered>` per dispatch (M-F wiring)
 - `orchestrator/tests/agent-mcp-config.test.ts` — 14 tests covering
   the resolver's contract (M-F shipped)
+
+### 2026-05-20 supplementary finding — novel stall mode post-M-F (gotribe-wiki-pages)
+
+12 days after M-F shipped (per-agent MCP scoping). New empirical signal
+that does NOT fit H4 (parallel-event-loop) or H6 (MCP cold-start) — the
+stall persists with both mitigations active.
+
+**Observed shape**:
+
+- Project: `gotribe-wiki-pages` (curriculum auto-fast-path build).
+- Mode: Mode B feature-graph SERIAL run — Wave 1 is `feat-scaffold`
+  ALONE (no parallel sibling dispatches). H4's parallel-pressure
+  precondition is absent.
+- Agent: `backend-builder` (declares `mcp_servers: []` per M-F — H6's
+  npx playwright cold-start precondition is absent).
+- Run id: `325ffd37-0a2b-4015-acc7-5b916565c018` (attempt 3 of 3).
+- Dispatch timestamp: `2026-05-20T20:49:25.057Z` per
+  `feature-graph-progress.json::inFlight[0].dispatchedAt`.
+- Single rate-limit event 19s in (`2026-05-20T20:49:44.833Z`,
+  `status: allowed`) — proves the SDK request DID reach Anthropic.
+- Two heartbeat warnings: "no SDK message in 102s" + "no SDK message
+  in 95s" — then **zero further warnings for 80+ minutes**.
+- Agent kept writing files in the worktree during the silence (new
+  files like `apps/api/src/common/errors.ts` appeared post-dispatch),
+  proving the agent process was alive + tool-calling internally.
+- Orchestrator process (pid 103084) alive with 113MB working set
+  but log file untouched since 20:56 (13min after dispatch).
+- Process tree at silence: TWO sibling orchestrator main processes
+  (this run + `gotribe-notifications` orchestrator from concurrent
+  operator) plus `gotribe-tribe-chat` apps/api + apps/web dev servers
+  — all on the same machine, **all 4 sharing the same
+  `claude-max-subscription` auth session**.
+- SIGINT to pid 103084 at 21:12 shut down cleanly. Exit was
+  `ERR_PNPM_RECURSIVE_RUN_FIRST_FAIL` — orchestrator did NOT
+  observe paused.json sentinel (written 30s before SIGINT) on
+  any polling cycle during the entire 80-min stall.
+
+**Why this is novel data**:
+
+1. **H4 precondition absent.** Single-feature wave; no `Promise.all`
+   parallelism in this run. Event-loop starvation from sibling
+   in-process dispatches doesn't apply.
+2. **H6 precondition absent.** M-F scoped backend-builder to
+   `mcp_servers: []` so no npx spawn. Confirmed via
+   `.claude/agents/backend-builder.md` frontmatter post-checkout.
+3. **Keepalive timer didn't drift — it STOPPED.** H4's model
+   predicts setInterval ticks landing 60-120s late under load. We
+   observed setInterval landing at 95s + 102s (close to the 90s
+   warn threshold, slight drift) and then **no further ticks for
+   80+ min**. That's not drift, that's the timer effectively dying.
+   The keepalive-gap abort never fired (which would have been the
+   bug-059 fix kicking in).
+4. **Cross-process auth-session contention.** Three independent
+   Node processes (two orchestrator mains + tribe-chat dev) all
+   using the same `claude-max-subscription` provider. Unlike H4's
+   in-process Promise.all hypothesis, contention is at the upstream
+   subscription layer.
+
+**New hypothesis H7 — auth-session-level backpressure causes
+silent SDK-stream pauses across processes**: When N independent
+processes share the same `claude-max-subscription` session and
+collectively exceed an undocumented per-session concurrency / rate
+ceiling, individual queries' streams are held open but no events
+flow. The bucket probe still reports `status: allowed` (the
+underlying 5h quota is fine; per-session concurrency is a separate
+shaping layer not surfaced in the `SDKRateLimitInfo` payload).
+
+Distinguishes from H1 (silent rate-limit at quota layer) in that
+H7 operates above the documented quota — even with the 5h bucket
+green and overage rejected, parallel sessions get silenced.
+
+Evidence FOR H7:
+
+- Quota probe at 21:10:52 (after 80-min stall): `five_hour: allowed,
+overage: rejected (org_level_disabled)`. No quota pressure
+  documented.
+- Three concurrent orchestrator/dev processes share the same
+  Anthropic auth session at the time of the stall.
+- Single rate-limit `status: allowed` event 19s into dispatch =
+  one round-trip succeeded. The next message NEVER came.
+- The agent process kept writing files post-dispatch (proof the
+  agent IS receiving tool-call instructions) — so the upstream
+  stream is sending SOMETHING but the orchestrator's
+  `for await (const msg of query.stream())` is not getting events.
+  This looks like message-drop, not connection-drop.
+
+Evidence AGAINST H7:
+
+- We can't directly measure per-session concurrency state (Anthropic
+  doesn't expose it).
+- Confirmation requires reproducing with EXACTLY N processes vs
+  N-1 and seeing the threshold.
+
+**New hypothesis H8 — heartbeat setInterval enters a tail-state
+where it stops firing once the SDK stream goes quiet on a
+single-feature dispatch**: distinct from H4's "drift under load".
+H4's empirical signature was setInterval ticks landing late but
+landing. H8's signature is ticks COMPLETELY stopping after 2 fires.
+Possible cause: the keepaliveTimer's `clearInterval` runs in a
+catch handler somewhere on a transient stream event the
+orchestrator handles but then re-enters the await loop without
+re-arming. (Speculation — requires source-walk of
+`runLlmAgent.ts` keepalive lifecycle.)
+
+Evidence FOR H8:
+
+- 2 warnings then 0 for 80+ min on a single-dispatch run.
+- Pid 103084 alive + RSS-growing (113MB) — process not crashed,
+  not GC-stalled.
+
+Evidence AGAINST H8:
+
+- bug-059 explicitly hardened both setInterval (keepalive) and
+  setTimeout (wall-clock) for this class. If H8 were a bug, bug-059's
+  regression tests should have caught it. Maybe a different code
+  path that bug-059 didn't touch.
+
+### Suggested next steps (operator-side, no code yet)
+
+1. **Reproduce with controlled concurrency**: kill the
+   `gotribe-notifications` orchestrator + the `gotribe-tribe-chat`
+   dev servers, then re-run `/start-build gotribe-wiki-pages`. If
+   the stall disappears → H7 confirmed.
+2. **If H7 confirmed**: file a follow-up `bug-XXX-auth-session-cross-
+process-contention` documenting the per-machine limit operator
+   discipline (only one auth-using process at a time on
+   claude-max-subscription).
+3. **If stall recurs with single process**: walk
+   `orchestrator/src/invoke-agent.ts::runLlmAgent`'s keepalive
+   lifecycle to find any path where setInterval is cleared without
+   re-arm. H8 lives there.
+
+### Cross-references for 2026-05-20 finding
+
+- `projects/gotribe-wiki-pages/.claude/state/325ffd37-0a2b-4015-acc7-5b916565c018/`
+  — feature-graph-progress.json + rate-limit-events.ndjson +
+  orchestrator.pid + paused.json (the empirical anchor for this
+  finding)
+- `projects/gotribe-wiki-pages/pipeline/logs/start-build-20260520-204923.log`
+  — orchestrator stdout for attempt 3 (the silent one)
+- `tasklist` output saved nowhere (ephemeral — captured in conversation
+  transcript only) showed 4 sibling node processes sharing the auth
+  session at silence time
