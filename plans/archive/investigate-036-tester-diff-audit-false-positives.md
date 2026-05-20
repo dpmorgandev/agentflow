@@ -1,7 +1,7 @@
 ---
 id: investigate-036-tester-diff-audit-false-positives
 type: investigation
-status: in-progress
+status: completed
 author-agent: claude-opus-4-7
 created: 2026-05-20
 updated: 2026-05-20
