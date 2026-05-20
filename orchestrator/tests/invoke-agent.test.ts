@@ -4877,6 +4877,7 @@ describe("invokeAgent — bug-132 dispatch transcripts", () => {
       projectRoot,
       pipelineRunId: TEST_RUN_ID,
       budget,
+      flags: [],
       queryFn: makeFakeQuery(() => ({
         subtype: "success",
         structured_output: { taskOutcomes: { t1: "completed" } },
@@ -5141,5 +5142,285 @@ describe("invokeAgent — bug-132 dispatch transcripts", () => {
     });
     // No dispatches/ directory should have been created.
     expect(existsSync(join(projectRoot, ".claude", "state"))).toBe(false);
+  });
+});
+
+// ─── bug-139 reviewer emits ReviewerOutput, not basic shape ───────────────
+//
+// Pre-bug-139: reviewer emitted `{ taskOutcomes, errors }` per the universal
+// dispatch template's example. ReviewerOutputSchema.safeParse failed →
+// reviewerOutput undefined → bug-109 retry routing dark. Empirical case:
+// gotribe-auth-signup 2026-05-20 feat-password-reset + feat-auth-signup both
+// failed this way (reviewer counter exhausted instead of routing to builder).
+//
+// bug-139 fix: (1) buildAgentPrompt is agent-aware — reviewer dispatches get
+// a ReviewerOutput-shape example in the sentinels; (2) ReviewerOutputSchema
+// accepts optional taskOutcomes + errors so one JSON satisfies both
+// consumers; (3) translateOutcomes derives per-task status from
+// overallVerdict when taskOutcomes is absent (pure rich-shape support).
+
+// Add agents/reviewer.md stub to globalYaml so tests can dispatch the
+// reviewer without ENOENT on the agent prompt file.
+const REVIEWER_GLOBAL_YAML_ADDITIONS = "";
+
+const reviewTask: Task = {
+  id: "X-review",
+  agent: "reviewer",
+  depends_on: [],
+  skills: [],
+  status: "pending",
+  screens: [],
+};
+
+const featContext = {
+  id: "feat-auth-x",
+  branch: "feat/auth-x",
+  priority: "P0" as const,
+};
+
+describe("invokeAgent — bug-139 reviewer emits ReviewerOutput", () => {
+  const REVIEWER_OUTPUT_NEEDS_REVISION = {
+    success: false,
+    featureId: "feat-auth-x",
+    dimensions: {
+      architecture: {
+        status: "fail",
+        issues: [
+          {
+            dimension: "architecture",
+            playbookSection: "§A2.5 rate-limiting",
+            severity: "error",
+            filePath: "apps/api/src/routes/auth.ts",
+            line: 23,
+            message: "missing rate-limit plugin",
+            retryTarget: {
+              agent: "backend-builder",
+              taskIds: ["auth-endpoint"],
+            },
+          },
+        ],
+      },
+      security: { status: "pass" },
+      compliance: { status: "pass" },
+      maintainability: { status: "pass" },
+      a11y: { status: "pass" },
+      performance: { status: "pass" },
+      "brief-delivery": { status: "pass" },
+    },
+    overallVerdict: "needs-revision",
+    issuesFound: [
+      {
+        dimension: "architecture",
+        playbookSection: "§A2.5 rate-limiting",
+        severity: "error",
+        filePath: "apps/api/src/routes/auth.ts",
+        line: 23,
+        message: "missing rate-limit plugin",
+        retryTarget: {
+          agent: "backend-builder",
+          taskIds: ["auth-endpoint"],
+        },
+      },
+    ],
+    retryTargets: [{ agent: "backend-builder", taskIds: ["auth-endpoint"] }],
+    toolsUsed: [],
+    headSha: null,
+    warnings: [],
+    taskOutcomes: { "X-review": "failed" },
+    errors: { "X-review": "needs-revision: architecture failed" },
+  };
+
+  function setupReviewerYaml(): void {
+    writeFileSync(
+      globalYaml,
+      `defaults:\n  build: claude-sonnet-4-6\nagents:\n  backend-builder: { tier: build, effort: medium, budgetUsd: 2 }\n  reviewer: { tier: build, effort: medium, budgetUsd: 2 }\n`,
+    );
+  }
+
+  it("ReviewerOutput with taskOutcomes + retryTargets parses successfully + reviewerOutput populated", async () => {
+    setupReviewerYaml();
+    const budget = mkBudget();
+    const queryFn = makeFakeQuery(() => ({
+      subtype: "success",
+      structured_output: REVIEWER_OUTPUT_NEEDS_REVISION,
+      total_cost_usd: 0.5,
+    }));
+    const invoke = createInvokeAgent({
+      projectRoot,
+      budget,
+      flags: [],
+      queryFn,
+      modelConfigOverride: {
+        globalPath: globalYaml,
+        projectPath: join(projectRoot, "no-project.yaml"),
+      },
+    });
+    const result = await invoke({
+      agent: "reviewer",
+      cwd: join(projectRoot, ".claude", "worktrees", "feat-auth-x"),
+      featureContext: featContext,
+      tasks: [reviewTask],
+    });
+    // bug-139: reviewerOutput should be populated (ReviewerOutputSchema parse succeeds).
+    expect(result.reviewerOutput).toBeDefined();
+    expect(result.reviewerOutput?.overallVerdict).toBe("needs-revision");
+    expect(result.reviewerOutput?.retryTargets).toHaveLength(1);
+    expect(result.reviewerOutput?.retryTargets[0]?.agent).toBe(
+      "backend-builder",
+    );
+    // translateOutcomes uses the inline taskOutcomes since they're present.
+    expect(result.taskStatus["X-review"]).toBe("failed");
+    expect(result.errors["X-review"]).toContain("needs-revision");
+  });
+
+  it("pure ReviewerOutput (no taskOutcomes) — translateOutcomes derives status from overallVerdict", async () => {
+    setupReviewerYaml();
+    const budget = mkBudget();
+    // Strip the optional taskOutcomes + errors fields.
+    const pureRich = {
+      ...REVIEWER_OUTPUT_NEEDS_REVISION,
+      overallVerdict: "approved",
+      issuesFound: [],
+      retryTargets: [],
+      success: true,
+      dimensions: {
+        ...REVIEWER_OUTPUT_NEEDS_REVISION.dimensions,
+        architecture: { status: "pass" },
+      },
+      taskOutcomes: undefined,
+      errors: undefined,
+    };
+    const queryFn = makeFakeQuery(() => ({
+      subtype: "success",
+      structured_output: pureRich,
+      total_cost_usd: 0.3,
+    }));
+    const invoke = createInvokeAgent({
+      projectRoot,
+      budget,
+      flags: [],
+      queryFn,
+      modelConfigOverride: {
+        globalPath: globalYaml,
+        projectPath: join(projectRoot, "no-project.yaml"),
+      },
+    });
+    const result = await invoke({
+      agent: "reviewer",
+      cwd: join(projectRoot, ".claude", "worktrees", "feat-auth-x"),
+      featureContext: featContext,
+      tasks: [reviewTask],
+    });
+    // Derived from overallVerdict=approved.
+    expect(result.taskStatus["X-review"]).toBe("completed");
+    expect(result.errors["X-review"]).toBeUndefined();
+  });
+
+  it("legacy basic-shape (back-compat) still parses via legacy fallback", async () => {
+    setupReviewerYaml();
+    const budget = mkBudget();
+    const queryFn = makeFakeQuery(() => ({
+      subtype: "success",
+      structured_output: {
+        taskOutcomes: { "X-review": "failed" },
+        errors: { "X-review": "needs-revision: legacy emission" },
+      },
+      total_cost_usd: 0.2,
+    }));
+    const invoke = createInvokeAgent({
+      projectRoot,
+      budget,
+      flags: [],
+      queryFn,
+      modelConfigOverride: {
+        globalPath: globalYaml,
+        projectPath: join(projectRoot, "no-project.yaml"),
+      },
+    });
+    const result = await invoke({
+      agent: "reviewer",
+      cwd: join(projectRoot, ".claude", "worktrees", "feat-auth-x"),
+      featureContext: featContext,
+      tasks: [reviewTask],
+    });
+    // Legacy fallback: translateOutcomes uses taskOutcomes.
+    expect(result.taskStatus["X-review"]).toBe("failed");
+    expect(result.errors["X-review"]).toContain("needs-revision");
+    // Legacy basic-shape lacks ReviewerOutput fields → reviewerOutput undefined.
+    // (Documented behavior: bug-109 routing only fires on rich-shape emissions.
+    // This is the empirical regression class from gotribe-auth-signup 2026-05-20
+    // — pre-bug-139 reviewer was forced into this path; post-bug-139 reviewer
+    // is steered toward the rich shape via the agent-aware prompt example.)
+    expect(result.reviewerOutput).toBeUndefined();
+  });
+
+  it("buildAgentPrompt for agent=reviewer includes ReviewerOutput example in sentinels", async () => {
+    setupReviewerYaml();
+    const budget = mkBudget();
+    const queryFn = makeFakeQuery(() => ({
+      subtype: "success",
+      structured_output: REVIEWER_OUTPUT_NEEDS_REVISION,
+      total_cost_usd: 0.1,
+    }));
+    const invoke = createInvokeAgent({
+      projectRoot,
+      budget,
+      flags: [],
+      queryFn,
+      modelConfigOverride: {
+        globalPath: globalYaml,
+        projectPath: join(projectRoot, "no-project.yaml"),
+      },
+    });
+    await invoke({
+      agent: "reviewer",
+      cwd: join(projectRoot, ".claude", "worktrees", "feat-auth-x"),
+      featureContext: featContext,
+      tasks: [reviewTask],
+    });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const calls = (queryFn as any).calls as Array<{ prompt: string }>;
+    expect(calls).toHaveLength(1);
+    const prompt = calls[0]!.prompt;
+    // Reviewer's sentineled example must show ReviewerOutput fields, not the basic shape.
+    expect(prompt).toContain("overallVerdict");
+    expect(prompt).toContain("retryTargets");
+    expect(prompt).toContain("dimensions");
+    expect(prompt).toContain("ReviewerOutput");
+    // Confirm the universal basic-shape example is NOT used for reviewer dispatches.
+    expect(prompt).not.toContain('"scaffold-next-app": "completed"');
+  });
+
+  it("buildAgentPrompt for agent=backend-builder preserves the universal basic-shape example", async () => {
+    setupReviewerYaml();
+    const budget = mkBudget();
+    const queryFn = makeFakeQuery(() => ({
+      subtype: "success",
+      structured_output: { taskOutcomes: { t1: "completed" } },
+      total_cost_usd: 0.1,
+    }));
+    const invoke = createInvokeAgent({
+      projectRoot,
+      budget,
+      flags: [],
+      queryFn,
+      modelConfigOverride: {
+        globalPath: globalYaml,
+        projectPath: join(projectRoot, "no-project.yaml"),
+      },
+    });
+    await invoke({
+      agent: "backend-builder",
+      cwd: join(projectRoot, ".claude", "worktrees", "feat-auth"),
+      featureContext,
+      tasks: [task1],
+    });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const calls = (queryFn as any).calls as Array<{ prompt: string }>;
+    expect(calls).toHaveLength(1);
+    const prompt = calls[0]!.prompt;
+    // Backend-builder dispatches retain the universal basic-shape example.
+    expect(prompt).toContain('"scaffold-next-app": "completed"');
+    expect(prompt).not.toContain("overallVerdict");
   });
 });

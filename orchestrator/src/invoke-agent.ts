@@ -2435,12 +2435,39 @@ function buildAgentPrompt(
       `${retryContext.taskId}: ${retryContext.errorMessage}\n`;
   }
 
+  // bug-139 (2026-05-20) — agent-aware sentinel example. The pre-bug-139
+  // universal template showed `{ taskOutcomes, errors }` and the reviewer
+  // rationally emitted THAT shape (following the prompt's LAST instruction).
+  // The bug-109 reviewer-driven retry routing requires the RICH
+  // ReviewerOutput shape (success/dimensions/overallVerdict/retryTargets).
+  // With basic-shape, ReviewerOutputSchema.safeParse failed → reviewerOutput
+  // undefined → bug-109 routing skipped → legacy retry re-dispatched the
+  // REVIEWER instead of named builders. This bug shipped the ReviewerOutput
+  // example for reviewer dispatches; ReviewerOutputSchema now accepts
+  // optional taskOutcomes + errors so one JSON satisfies BOTH consumers.
+  const sentinelExample =
+    agent === "reviewer"
+      ? `{ "success": true, "featureId": "${args.featureContext.id}", ` +
+        `"dimensions": { "architecture": {"status":"pass"}, "security": {"status":"pass"}, ` +
+        `"compliance": {"status":"pass"}, "maintainability": {"status":"pass"}, ` +
+        `"a11y": {"status":"pass"}, "performance": {"status":"pass"}, ` +
+        `"brief-delivery": {"status":"pass"} }, "overallVerdict": "approved", ` +
+        `"issuesFound": [], "retryTargets": [], "toolsUsed": [], "headSha": null, ` +
+        `"warnings": [], "taskOutcomes": { "<your-review-task-id>": "completed" }, ` +
+        `"errors": {} }`
+      : `{ "taskOutcomes": { "scaffold-next-app": "completed" }, "errors": {} }`;
+
+  const sentinelContractDescription =
+    agent === "reviewer"
+      ? `return a final ReviewerOutput JSON (per @repo/orchestrator-contracts) — see reviewer.md §"Return JSON" for the full shape including dimensions, overallVerdict, retryTargets[], and the OPTIONAL taskOutcomes / errors fields (bug-139)`
+      : `return a final JSON message with shape: ` +
+        `{ "taskOutcomes": { "<task-id>": "completed" | "failed", ... }, ` +
+        `"errors": { "<task-id>": "<one-line summary; if failed, include WHY in <=200 chars>" } }`;
+
   prompt +=
     `\nYour working directory is the feature worktree. Execute your skill ` +
     `(the factory maps agent names to their SKILL.md). When you finish, ` +
-    `return a final JSON message with shape:\n` +
-    `{ "taskOutcomes": { "<task-id>": "completed" | "failed", ... }, ` +
-    `"errors": { "<task-id>": "<one-line summary; if failed, include WHY in <=200 chars>" } }\n` +
+    `${sentinelContractDescription}.\n` +
     // bug-007: sentinel contract for unambiguous extraction. The orchestrator's
     // text parser is brittle against arbitrary markdown wrappers (backticks,
     // code fences, prose, emoji) — sentinels eliminate that ambiguity entirely.
@@ -2448,7 +2475,7 @@ function buildAgentPrompt(
     `<<<END_TASK_OUTCOME>>> sentinels so the orchestrator can find it ` +
     `unambiguously. Example:\n` +
     `<<<TASK_OUTCOME>>>\n` +
-    `{ "taskOutcomes": { "scaffold-next-app": "completed" }, "errors": {} }\n` +
+    `${sentinelExample}\n` +
     `<<<END_TASK_OUTCOME>>>\n` +
     // feat-055 (2026-05-05): instruct sentineled-JSON-only output. Earlier
     // prompt invited a freeform markdown summary outside the sentinels —
@@ -2822,6 +2849,7 @@ function translateOutcomes(
   const obj = parsed as {
     taskOutcomes?: unknown;
     errors?: unknown;
+    overallVerdict?: unknown;
   };
   const rawOutcomes =
     obj.taskOutcomes && typeof obj.taskOutcomes === "object"
@@ -2831,6 +2859,39 @@ function translateOutcomes(
     obj.errors && typeof obj.errors === "object"
       ? (obj.errors as Record<string, unknown>)
       : null;
+
+  // bug-139 (2026-05-20) — ReviewerOutput-shape detection. When the agent
+  // emits a ReviewerOutput WITHOUT taskOutcomes (the pure-rich-shape case),
+  // derive per-task status from overallVerdict so the orchestrator's task
+  // accounting still works:
+  //   "approved"       → all dispatched tasks completed
+  //   "needs-revision" → all dispatched tasks failed (bug-109 routing fires
+  //                       next to route to named retryTargets)
+  //   "blocked"        → all dispatched tasks failed (bug-109 halts feature)
+  // The bug-139 schema bump also makes taskOutcomes optional on ReviewerOutput,
+  // so reviewers may emit them inline; if present, the legacy fallback below
+  // wins. This branch only fires when taskOutcomes is absent AND
+  // overallVerdict is present.
+  if (
+    !rawOutcomes &&
+    (obj.overallVerdict === "approved" ||
+      obj.overallVerdict === "needs-revision" ||
+      obj.overallVerdict === "blocked")
+  ) {
+    const derivedStatus: "completed" | "failed" =
+      obj.overallVerdict === "approved" ? "completed" : "failed";
+    for (const t of tasks) {
+      taskStatus[t.id] = derivedStatus;
+      if (derivedStatus === "failed") {
+        const errVal = rawErrors?.[t.id];
+        errors[t.id] =
+          typeof errVal === "string"
+            ? errVal
+            : `reviewer overallVerdict=${obj.overallVerdict} (bug-139 derived; see reviewerOutput.issuesFound for detail)`;
+      }
+    }
+    return { taskStatus, errors };
+  }
 
   if (!rawOutcomes) {
     // Neither shape matched. Surface the BuilderOutput zod error so future

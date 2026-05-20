@@ -102,7 +102,7 @@ Set `last_writing_agent: "reviewer"` ONLY if you actually committed something (r
 
 ## Return JSON
 
-Emit `ReviewerOutput` per `@repo/orchestrator-contracts`:
+Emit `ReviewerOutput` per `@repo/orchestrator-contracts`. **The sentineled JSON the orchestrator extracts IS the ReviewerOutput** (per bug-139 — the universal dispatch template now shows the ReviewerOutput shape for your dispatches). Include `taskOutcomes` + `errors` inline so the orchestrator's task accounting works alongside bug-109's reviewer-driven retry routing:
 
 ```json
 {
@@ -123,9 +123,15 @@ Emit `ReviewerOutput` per `@repo/orchestrator-contracts`:
   "retryTargets": [{ "agent": "...", "taskIds": [...], "scope": "...", "files": [...], "errorContext": "..." }],
   "toolsUsed": [<every grep/tool command you ran>],
   "headSha": null (usual — you didn't commit) | <sha>,
-  "warnings": [...]
+  "warnings": [...],
+  "taskOutcomes": { "<your-review-task-id>": "completed" | "failed" },
+  "errors": { "<your-review-task-id>": "<one-line summary mirroring overallVerdict; orchestrator surfaces this to operator logs>" }
 }
 ```
+
+**Why `taskOutcomes` + `errors` are required on every emission (bug-139):** the orchestrator's `translateOutcomes` derives per-task status from `taskOutcomes` for its bookkeeping; the bug-109 reviewer-driven retry routing reads `retryTargets[]` from the same JSON to know which builders to re-dispatch. Pre-bug-139, the reviewer emitted ONLY `{ taskOutcomes, errors }` (no ReviewerOutput fields), so `bug-109` routing was silently dark — feature-graph fell back to legacy retry that re-dispatched the REVIEWER (wrong agent), exhausting the reviewer's counter and failing the feature even when retryTargets[] had explicit, actionable recipes. Smoking gun: gotribe-auth-signup 2026-05-20 feat-password-reset + feat-auth-signup both failed this exact way.
+
+When `overallVerdict === "approved"`: set `taskOutcomes.<your-review-task-id>: "completed"` + leave `errors: {}`. When `needs-revision`: set `taskOutcomes.<your-review-task-id>: "failed"` + put a one-line summary in `errors.<your-review-task-id>` (the dispatched orchestrator surfaces this to logs; full detail belongs in `issuesFound[]`). When `blocked`: same as needs-revision but the feature halts immediately instead of routing.
 
 **`retryTargets[]` shape (bug-125 enrichment).** The orchestrator's dispatch template branches on the optional `scope` field to pick the right retry envelope. Required fields per entry:
 
