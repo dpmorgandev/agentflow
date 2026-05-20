@@ -1008,6 +1008,44 @@ function abortFailedMerge(projectRoot: string): void {
 }
 
 /**
+ * bug-130 (2026-05-19) — capture a worktree's HEAD sha + porcelain status
+ * byte-count. Used at retry-dispatch boundaries to distinguish:
+ *   - no-attempt:           HEAD unchanged + porcelainBytes unchanged
+ *   - attempted-uncommitted: HEAD unchanged + porcelainBytes grew
+ *   - committed:            HEAD changed
+ *
+ * The first empirical case (gotribe-member-profile feat-member-read,
+ * 2026-05-19) reported "ZERO new backend commits" on bug-109 routing
+ * retries — too coarse to pick between H1 (agent silently skipped the
+ * fix), H2 (agent applied the fix but its self-verify failed so no
+ * commit), and H3 (agent intended partial). One more case with this
+ * instrumentation distinguishes the three. Returns "unknown" HEAD on any
+ * failure (no git repo, detached HEAD, etc.) so logging continues.
+ */
+function snapshotWorktreeState(cwd: string): {
+  head: string;
+  porcelainBytes: number;
+} {
+  let head = "unknown";
+  let porcelainBytes = 0;
+  try {
+    const headRes = spawnSync("git", ["rev-parse", "HEAD"], {
+      cwd,
+      encoding: "utf8",
+    });
+    if (headRes.status === 0) head = headRes.stdout.trim();
+    const porcRes = spawnSync("git", ["status", "--porcelain"], {
+      cwd,
+      encoding: "utf8",
+    });
+    if (porcRes.status === 0) porcelainBytes = porcRes.stdout.length;
+  } catch {
+    /* best-effort */
+  }
+  return { head, porcelainBytes };
+}
+
+/**
  * Per refactor-004 Appendix D: open a worktree, walk agent_sequence[]
  * with per-task retries, close the worktree (merge to main), handle
  * merge conflicts via resolve-conflict-handoff routing.
@@ -1397,6 +1435,12 @@ export async function runFeature(
               `named changes. Run lint+typecheck+test, then report completed.`;
           }
 
+          // bug-130 instrumentation: capture worktree state before + after
+          // the reviewer-driven retry so the next empirical case
+          // distinguishes H1 (silently skipped — no diff at all) from H2
+          // (attempted but failed self-verify — uncommitted diff present)
+          // from H3 (committed partial work). Logged unconditionally; cheap.
+          const bug130PreState = snapshotWorktreeState(worktreeCwd);
           attempts += 1;
           const retryResult = await ctx.invokeAgent({
             agent: targetAgent,
@@ -1409,6 +1453,23 @@ export async function runFeature(
             },
           });
           totalCostUsd += retryResult.costUsd;
+          const bug130PostState = snapshotWorktreeState(worktreeCwd);
+          const bug130HeadChanged =
+            bug130PreState.head !== bug130PostState.head &&
+            bug130PostState.head !== "unknown";
+          const bug130UncommittedDelta =
+            bug130PostState.porcelainBytes - bug130PreState.porcelainBytes;
+          const bug130DiffShape = bug130HeadChanged
+            ? "committed"
+            : bug130UncommittedDelta > 0
+              ? "attempted-uncommitted"
+              : "no-attempt";
+          console.error(
+            `[bug-130-trace] reviewer-driven retry → ${targetAgent} on ` +
+              `${feature.id}: diffShape=${bug130DiffShape} ` +
+              `(HEAD ${bug130PreState.head.slice(0, 8)} → ${bug130PostState.head.slice(0, 8)}, ` +
+              `uncommittedDelta=${bug130UncommittedDelta}b)`,
+          );
           lastWritingAgent = retryResult.lastWritingAgent ?? targetAgent;
           for (const t of targetTasks) {
             taskOutcomes[t.id] = retryResult.taskStatus[t.id] ?? "failed";
