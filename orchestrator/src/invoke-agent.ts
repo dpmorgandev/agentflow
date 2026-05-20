@@ -2,6 +2,7 @@ import { exec } from "node:child_process";
 import {
   auditTesterDiff,
   formatViolations,
+  resolveAuditBaseRef,
   type AuditViolation,
 } from "./tester-diff-audit.js";
 import {
@@ -2094,9 +2095,15 @@ async function runLlmAgent(
     if (agent === "tester") {
       genuineProductBugs = parseGenuineProductBugs(extracted.parsed);
       const flagged = (genuineProductBugs?.length ?? 0) > 0;
+      // bug-136 (Q3): replaced literal "HEAD~5" with merge-base-with-master.
+      // HEAD~5 walked back through cascading-feature merge commits and the
+      // audit fired on files from OTHER feature branches the current tester
+      // never authored (gotribe-auth-signup feat-auth-signin 2026-05-20).
+      // merge-base anchors at the branch-off point with master — the
+      // canonical "what did THIS feature add?" cutoff.
       const audited = injectAuditViolations(
         args.cwd,
-        "HEAD~5",
+        resolveAuditBaseRef(args.cwd),
         flagged,
         translated.errors,
       );

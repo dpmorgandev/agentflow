@@ -84,6 +84,39 @@ export interface AuditTesterDiffResult {
   warnings: AuditViolation[];
 }
 
+/**
+ * bug-136 (Q3, 2026-05-20) — resolve the canonical baseRef for the
+ * tester-diff audit: the merge-base of HEAD with master (or main).
+ *
+ * Empirical motivator: gotribe-auth-signup feat-auth-signin 2026-05-20
+ * — `baseRef=HEAD~5` walked back through 2 cascading merge commits
+ * (feat/feat-email-stub + feat/feat-jwt-tokens) and the audit fired
+ * on 3 NODE_ENV=production lines in files the current tester never
+ * touched. Merge-base is the canonical anchor for "what did this
+ * branch add since it diverged from master?".
+ *
+ * Fallback chain: master → main → HEAD~5 (preserves legacy behavior
+ * on bare repos / pre-master test fixtures). Best-effort: every
+ * branch is wrapped in try/catch so a malformed git tree degrades
+ * to the legacy anchor rather than throwing into the caller.
+ */
+export function resolveAuditBaseRef(worktreePath: string): string {
+  const opts: { cwd: string; encoding: "utf8" } = {
+    cwd: worktreePath,
+    encoding: "utf8",
+  };
+  for (const branch of ["master", "main"]) {
+    try {
+      const sha = execSync(`git merge-base HEAD ${branch}`, opts).trim();
+      if (sha) return sha;
+    } catch {
+      /* branch missing — try next */
+    }
+  }
+  // Legacy fallback — preserves pre-bug-136 behavior on edge-case repos.
+  return "HEAD~5";
+}
+
 function defaultExecGitDiff(worktreePath: string, baseRef: string): string {
   // Limit to test-spec files (the tester's allowed paths per
   // .claude/rules/testing-policy.md §"Allowed paths"). bug-024 source-file
@@ -207,13 +240,26 @@ function snippet(content: string): string {
  * / non-UUID (short numeric strings, short alpha-numeric). The empirical
  * smoking gun: `const BOOK_ID = "1001"` (the reading-log-01 incident).
  *
- * Conservative: only flag when the identifier name contains "id" or "ID" or
- * "Id" AND the assigned value is a string of length ≤ 6 OR a number literal.
- * False-positive case (`MAX_ID = "9999"`) is tolerated; the rationale tells
- * the operator to verify.
+ * bug-136 (Q1, 2026-05-20) — PAIRED-SIGNAL requirement. The original heuristic
+ * (identifier ends in `id`/`ID` + value is short string/number) fired on too
+ * many false positives: normal in-memory test fixtures (`id: "u1"`) +
+ * Playwright data-attribute selectors (`data-screen-id='signin'`). The
+ * reading-log-01 TRUE-POSITIVE had BOTH a literal-short-ID assignment AND a
+ * `Number(BOOK_ID)` / `String(BOOK_ID)` call on the same identifier. We now
+ * require BOTH signals to fire: the cross-check in `auditTesterDiff` keeps
+ * only seed-data-shape violations whose matched identifier ALSO appears in
+ * a type-coercion call (per `getCoercedIdentifiers`).
+ *
+ * The detector returns INTERIM violations annotated with the matched
+ * identifier in `__matchedIdentifier`; the cross-check filters them.
  */
-function detectSeedDataShape(lines: DiffLine[]): AuditViolation[] {
-  const out: AuditViolation[] = [];
+type InterimSeedDataShape = AuditViolation & {
+  __matchedIdentifier: string;
+  __matchedValue: string;
+};
+
+function detectSeedDataShape(lines: DiffLine[]): InterimSeedDataShape[] {
+  const out: InterimSeedDataShape[] = [];
   // const X_ID = "1234" / let xId = "abc" / X_ID: "1001"
   // Capture identifier name + value.
   const pattern =
@@ -230,7 +276,36 @@ function detectSeedDataShape(lines: DiffLine[]): AuditViolation[] {
       line: l.line,
       snippet: snippet(l.content),
       rationale: `Hardcoded short literal ID (${m[2]}) assigned to ${m[1]}. If production IDs are CUID/UUID-shaped (e.g. \"cmovsn7vw...\"), the build's Number(id) / String(id) may behave correctly on short IDs but fail on real ones. Verify the format matches production data — if it doesn't, flag as genuineProductBugs[] instead of seed-shaping the fixture.`,
+      __matchedIdentifier: m[1]!,
+      __matchedValue: m[2]!,
     });
+  }
+  return out;
+}
+
+/**
+ * bug-136 (Q1, 2026-05-20) — extract the set of identifiers (and literal
+ * string values) that appear as the argument to a type-coercion call
+ * (`Number(x)` / `String(x)` / `parseInt(x)` / `parseFloat(x)`) in any
+ * added diff line. Used by the paired-signal cross-check on seed-data-shape:
+ * a violation is only promoted to blocking when the matched identifier
+ * ALSO appears in this set.
+ *
+ * Matches both `Number(BOOK_ID)` (identifier argument) and `Number("1001")`
+ * (literal-string argument). The latter form is what the reading-log-01
+ * empirical case used; preserving it keeps the detector backward-compatible
+ * with that fixture shape.
+ */
+function getCoercedIdentifiers(lines: DiffLine[]): Set<string> {
+  const out = new Set<string>();
+  const idArgPattern =
+    /\b(?:Number|parseInt|parseFloat|String)\s*\(\s*([a-zA-Z_$][a-zA-Z0-9_$]*)\b/g;
+  const literalArgPattern =
+    /\b(?:Number|parseInt|parseFloat|String)\s*\(\s*["'`]([a-zA-Z0-9-]{1,6})["'`]/g;
+  for (const l of lines) {
+    if (!l.added) continue;
+    for (const m of l.content.matchAll(idArgPattern)) out.add(m[1]!);
+    for (const m of l.content.matchAll(literalArgPattern)) out.add(m[1]!);
   }
   return out;
 }
@@ -450,6 +525,26 @@ const DIFF_PRODUCTION_SCOPE_PATTERNS: ReadonlyArray<RegExp> = [
   /process\.env\[["']NODE_ENV["']\]\s*=\s*["']production["']/,
 ];
 
+// bug-136 (Q2, 2026-05-20) — paired-signal: brief-scoped-out only fires
+// when the test block ALSO contains a throw-expectation. The bug-133
+// TRUE-POSITIVE case had `expect(() => createEmailProvider()).toThrow()`
+// 2 lines after the NODE_ENV=production assignment. Legitimate
+// production-mode behavior verification (the false-positive class:
+// `Secure` cookie flag check, my own WARN-not-throw test) uses
+// non-throw matchers like `toBeInstanceOf` / `toHaveBeenCalled` —
+// no `.toThrow()`.
+const DIFF_THROW_EXPECTATION_PATTERNS: ReadonlyArray<RegExp> = [
+  /\.toThrow\s*\(/,
+  /\.rejects\.toThrow\s*\(/,
+  /\.toThrowError\s*\(/,
+];
+// Window (in added-diff-line indices, post-filter) within which a throw-
+// expectation must appear after the NODE_ENV=production line for the
+// paired signal to fire. ~20 lines covers most test-block bodies; tighter
+// risks false negatives on multi-arrange/act tests, looser risks
+// false positives on unrelated throws elsewhere in the file.
+const PAIRED_SIGNAL_WINDOW_LINES = 20;
+
 function detectBriefScopedOutEnrichment(
   lines: DiffLine[],
   briefContent: string | undefined,
@@ -460,13 +555,47 @@ function detectBriefScopedOutEnrichment(
   );
   if (!briefMatchesProductionScopeOut) return [];
 
+  // Build a per-file list of (line-index-in-added-stream, content) pairs
+  // so we can window-scan for paired throw-expectations.
+  const addedByFile = new Map<
+    string,
+    Array<{ idx: number; content: string }>
+  >();
+  let addedIdx = 0;
+  for (const l of lines) {
+    if (!l.added) continue;
+    const slot = addedByFile.get(l.file) ?? [];
+    slot.push({ idx: addedIdx, content: l.content });
+    addedByFile.set(l.file, slot);
+    addedIdx++;
+  }
+
   const out: AuditViolation[] = [];
   for (const l of lines) {
     if (!l.added) continue;
-    const matched = DIFF_PRODUCTION_SCOPE_PATTERNS.some((re) =>
+    const nodeEnvMatched = DIFF_PRODUCTION_SCOPE_PATTERNS.some((re) =>
       re.test(l.content),
     );
-    if (!matched) continue;
+    if (!nodeEnvMatched) continue;
+    // bug-136 (Q2): paired-signal check — require a throw-expectation in
+    // the same file within the next PAIRED_SIGNAL_WINDOW_LINES added lines.
+    const sameFileAdded = addedByFile.get(l.file) ?? [];
+    const myIdx = sameFileAdded.findIndex((e) => e.content === l.content);
+    let throwSeenNearby = false;
+    if (myIdx >= 0) {
+      const windowEnd = Math.min(
+        sameFileAdded.length,
+        myIdx + 1 + PAIRED_SIGNAL_WINDOW_LINES,
+      );
+      for (let i = myIdx + 1; i < windowEnd; i++) {
+        const candidate = sameFileAdded[i]!.content;
+        if (DIFF_THROW_EXPECTATION_PATTERNS.some((re) => re.test(candidate))) {
+          throwSeenNearby = true;
+          break;
+        }
+      }
+    }
+    if (!throwSeenNearby) continue;
     out.push({
       kind: "brief-scoped-out-enrichment",
       file: l.file,
@@ -493,8 +622,30 @@ export function auditTesterDiff(
   const diffText = exec(opts.worktreePath, opts.baseRef);
   const lines = parseUnifiedDiff(diffText);
 
+  // bug-136 (Q1, 2026-05-20) — paired-signal cross-check for seed-data-shape.
+  // Pre-compute the set of identifiers + literal values that appear as
+  // arguments to a type-coercion call anywhere in the diff. Keep only
+  // seed-data-shape violations whose matched identifier (or value) is in
+  // that set — the reading-log-01 TRUE-POSITIVE had BOTH signals; the
+  // gotribe-auth-signup FALSE-POSITIVE corpus has only the seed-shape
+  // signal alone.
+  const coercedSet = getCoercedIdentifiers(lines);
+  const seedRaw = detectSeedDataShape(lines);
+  const seedFiltered: AuditViolation[] = seedRaw
+    .filter(
+      (v) =>
+        coercedSet.has(v.__matchedIdentifier) ||
+        coercedSet.has(v.__matchedValue),
+    )
+    // Strip the interim metadata fields from the public shape.
+    .map(({ __matchedIdentifier: _i, __matchedValue: _v, ...rest }) => {
+      void _i;
+      void _v;
+      return rest;
+    });
+
   const violations: AuditViolation[] = [
-    ...detectSeedDataShape(lines),
+    ...seedFiltered,
     ...detectUrlSubstitution(lines),
     ...detectAssertionLoosening(lines),
     ...detectRemovedAssertions(lines),
