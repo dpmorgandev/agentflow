@@ -3761,3 +3761,154 @@ describe("bug-092 — mergeFirst on partial success", () => {
     }
   });
 });
+
+// ─── bug-142 — orphan-route exemption to bug-093 affectsFiles guard ─────
+//
+// Pre-bug-142: bug-093 guard required commit-overlap with bug.affectsFiles.
+// For reachability-orphan bugs, affectsFiles=[orphan-component-itself] but
+// VALID fixes ADD a reference (Link/href/router.push) from a DIFFERENT file
+// (nav surface, email template, etc.). The guard rejected valid fixes →
+// 28min retry cycle per orphan bug. Empirical: gotribe-auth-signup 2026-05-21
+// bug-orphan-route-reset-password took 3 attempts (bug-082 then bug-093 then
+// finally landed).
+
+import {
+  commitReferencesOrphanRoute,
+  routeFromComponentPath,
+} from "../src/fix-bugs-loop.js";
+
+describe("bug-142 — routeFromComponentPath", () => {
+  it("derives /reset-password from apps/web/app/reset-password/page.tsx", () => {
+    expect(routeFromComponentPath("apps/web/app/reset-password/page.tsx")).toBe(
+      "/reset-password",
+    );
+  });
+
+  it("derives /verify-email/consume from nested path", () => {
+    expect(
+      routeFromComponentPath("apps/web/app/verify-email/consume/page.tsx"),
+    ).toBe("/verify-email/consume");
+  });
+
+  it("strips Next.js route groups in parens — (auth)/signin → /signin", () => {
+    expect(routeFromComponentPath("apps/web/app/(auth)/signin/page.tsx")).toBe(
+      "/signin",
+    );
+  });
+
+  it("derives / from apps/web/app/page.tsx (root)", () => {
+    expect(routeFromComponentPath("apps/web/app/page.tsx")).toBe("/");
+  });
+
+  it("returns null for non-App-Router paths", () => {
+    expect(routeFromComponentPath("apps/api/src/routes/auth.ts")).toBeNull();
+    expect(routeFromComponentPath("packages/ui-kit/src/button.tsx")).toBeNull();
+  });
+});
+
+describe("bug-142 — commitReferencesOrphanRoute", () => {
+  let repoRoot: string;
+  let cleanup: () => void;
+
+  function git(cwd: string, cmd: string): string {
+    return execSync(`git ${cmd}`, {
+      cwd,
+      stdio: ["ignore", "pipe", "pipe"],
+    }).toString();
+  }
+
+  beforeEach(() => {
+    repoRoot = mkdtempSync(join(tmpdir(), "bug-142-"));
+    cleanup = () => rmSync(repoRoot, { recursive: true, force: true });
+    git(repoRoot, "init -q");
+    git(repoRoot, "config user.email test@example.com");
+    git(repoRoot, "config user.name test");
+    writeFileSync(join(repoRoot, "README.md"), "# test\n");
+    git(repoRoot, "add -A");
+    git(repoRoot, "commit -q -m initial");
+  });
+
+  afterEach(() => cleanup());
+
+  it('matches href="/route" addition on a non-affectsFiles file', () => {
+    const before = git(repoRoot, "rev-parse HEAD").trim();
+    mkdirSync(join(repoRoot, "apps", "web", "app", "forgot-password"), {
+      recursive: true,
+    });
+    writeFileSync(
+      join(repoRoot, "apps", "web", "app", "forgot-password", "page.tsx"),
+      `import Link from "next/link";\nexport default function Page() {\n  return <Link href="/reset-password">Reset</Link>;\n}\n`,
+    );
+    git(repoRoot, "add -A");
+    git(repoRoot, "commit -q -m fix");
+    const after = git(repoRoot, "rev-parse HEAD").trim();
+    expect(
+      commitReferencesOrphanRoute(
+        repoRoot,
+        before,
+        after,
+        "apps/web/app/reset-password/page.tsx",
+      ),
+    ).toBe(true);
+  });
+
+  it("matches email-template `${APP_URL}/route` pattern", () => {
+    const before = git(repoRoot, "rev-parse HEAD").trim();
+    mkdirSync(join(repoRoot, "apps", "api", "src", "email"), {
+      recursive: true,
+    });
+    writeFileSync(
+      join(repoRoot, "apps", "api", "src", "email", "verify.ts"),
+      `export const body = \`Click: \${APP_URL}/verify-email/consume?token=\${token}\`;\n`,
+    );
+    git(repoRoot, "add -A");
+    git(repoRoot, "commit -q -m fix");
+    const after = git(repoRoot, "rev-parse HEAD").trim();
+    expect(
+      commitReferencesOrphanRoute(
+        repoRoot,
+        before,
+        after,
+        "apps/web/app/verify-email/consume/page.tsx",
+      ),
+    ).toBe(true);
+  });
+
+  it("returns false when no reference to the orphan route exists in the diff", () => {
+    const before = git(repoRoot, "rev-parse HEAD").trim();
+    mkdirSync(join(repoRoot, "apps", "web", "app", "forgot-password"), {
+      recursive: true,
+    });
+    writeFileSync(
+      join(repoRoot, "apps", "web", "app", "forgot-password", "page.tsx"),
+      `export default function Page() { return <div>unrelated</div>; }\n`,
+    );
+    git(repoRoot, "add -A");
+    git(repoRoot, "commit -q -m unrelated");
+    const after = git(repoRoot, "rev-parse HEAD").trim();
+    expect(
+      commitReferencesOrphanRoute(
+        repoRoot,
+        before,
+        after,
+        "apps/web/app/reset-password/page.tsx",
+      ),
+    ).toBe(false);
+  });
+
+  it("returns false when orphan path isn't an App Router page", () => {
+    const before = git(repoRoot, "rev-parse HEAD").trim();
+    writeFileSync(join(repoRoot, "noop.txt"), "x\n");
+    git(repoRoot, "add -A");
+    git(repoRoot, "commit -q -m noop");
+    const after = git(repoRoot, "rev-parse HEAD").trim();
+    expect(
+      commitReferencesOrphanRoute(
+        repoRoot,
+        before,
+        after,
+        "apps/api/src/routes/auth.ts",
+      ),
+    ).toBe(false);
+  });
+});

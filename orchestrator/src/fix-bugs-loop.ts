@@ -1,4 +1,4 @@
-import { execSync } from "node:child_process";
+import { execSync, spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -1987,15 +1987,114 @@ async function dispatchAgentsForBug(args: {
         bug.affectsFiles.length > 0 &&
         !diffOverlapsBugScope(changedPaths, bug.affectsFiles)
       ) {
-        errorLog.push(
-          `[unverified-completion] agent(s) [${bug.agentSequence.join(", ")}] committed source changes but NONE overlap with bug.affectsFiles (expected one of: ${bug.affectsFiles.join(", ")}; actually touched: ${changedPaths.join(", ")}); rejecting as silent-failure (bug-093)`,
-        );
-        return { success: false, costUsd, errorLog };
+        // bug-142 (2026-05-21) — orphan-route exemption. For
+        // `reachability-orphan` bugs, the affectsFile is the orphan
+        // component itself; the VALID fix lives in a DIFFERENT file (a
+        // nav surface that adds a Link / href / router.push pointing at
+        // the orphan route). Reject would force the bug-fixer to also
+        // touch the orphan file (adding a no-op edit) to game the guard.
+        // Instead: accept any commit whose diff CONTENT references the
+        // orphan route. Falls through to legacy strict-overlap check on
+        // any non-orphan bug or when the route reference isn't found.
+        if (
+          bug.source === "reachability-orphan" &&
+          bug.orphan &&
+          commitReferencesOrphanRoute(
+            worktreeCwd,
+            headBeforeDispatch,
+            headAfterDispatch,
+            bug.orphan.componentPath,
+          )
+        ) {
+          // Reference-adding fix detected; treat as valid commit.
+        } else {
+          errorLog.push(
+            `[unverified-completion] agent(s) [${bug.agentSequence.join(", ")}] committed source changes but NONE overlap with bug.affectsFiles (expected one of: ${bug.affectsFiles.join(", ")}; actually touched: ${changedPaths.join(", ")}); rejecting as silent-failure (bug-093)`,
+          );
+          return { success: false, costUsd, errorLog };
+        }
       }
     }
   }
 
   return { success: true, costUsd, errorLog };
+}
+
+/**
+ * bug-142 (2026-05-21) — derive the route URL from an orphan component's
+ * file path. Next.js App Router conventions:
+ *   apps/web/app/reset-password/page.tsx         → /reset-password
+ *   apps/web/app/verify-email/consume/page.tsx   → /verify-email/consume
+ *   apps/web/app/(auth)/signin/page.tsx          → /signin    (route groups stripped)
+ *   apps/web/app/page.tsx                        → /
+ * Returns null when the path doesn't look like an App Router page.
+ */
+export function routeFromComponentPath(componentPath: string): string | null {
+  const m = componentPath.match(/^apps\/web\/app\/(.*)page\.tsx$/);
+  if (!m) return null;
+  const segments = (m[1] ?? "")
+    .split("/")
+    .filter((s) => s.length > 0)
+    // Next.js route groups: (auth) / (dashboard) — wrap parens, not in URL.
+    .filter((s) => !(s.startsWith("(") && s.endsWith(")")));
+  if (segments.length === 0) return "/";
+  return "/" + segments.join("/");
+}
+
+/**
+ * bug-142 (2026-05-21) — best-effort check: does the cumulative commit
+ * diff (headBefore..headAfter) reference the orphan's route URL? Matches
+ * `href="/route"`, `href='/route'`, `to="/route"`, `router.push("/route")`,
+ * `redirect("/route")`, `Link href={"/route"}`, or a bare string occurrence
+ * (`"/route"` / `'/route'` / `${appUrl}/route`).
+ *
+ * Returns true on match. Returns false on no match OR any exec error
+ * (defensive — never throws into the bug-093 guard's caller).
+ */
+export function commitReferencesOrphanRoute(
+  worktreeCwd: string,
+  headBeforeDispatch: string,
+  headAfterDispatch: string,
+  orphanComponentPath: string,
+): boolean {
+  const route = routeFromComponentPath(orphanComponentPath);
+  if (!route) return false;
+  try {
+    // git diff over the dispatch window, full content (no --unified=0 here
+    // because we want to grep for the route string anywhere in the diff).
+    const result = spawnSync(
+      "git",
+      [
+        "-c",
+        "core.longpaths=true",
+        "diff",
+        `${headBeforeDispatch}..${headAfterDispatch}`,
+      ],
+      {
+        cwd: worktreeCwd,
+        encoding: "utf8",
+        maxBuffer: 64 * 1024 * 1024,
+        windowsHide: true,
+      },
+    );
+    if (result.status !== 0 || typeof result.stdout !== "string") return false;
+    // Look for the route string on an ADDED line (prefix `+`). The diff's
+    // own `+++ b/path` file-header lines start with `+++` (three chars)
+    // and won't match `+route` patterns.
+    const routeEscaped = route.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    // Patterns covering common reference shapes:
+    //   href="/route"  href='/route'  href=\`/route\`  to="/route"
+    //   router.push("/route")  redirect("/route")  Link href={"/route"}
+    //   bare string literal occurrences ("/route" / '/route' / `/route`)
+    //   email-template style: `${APP_URL}/route`
+    const patterns: RegExp[] = [
+      new RegExp(`^\\+[^+].*["'\`]${routeEscaped}(?:[?#"'\`]|$)`, "m"),
+      new RegExp(`^\\+[^+].*\\$\\{[^}]+\\}${routeEscaped}(?:[?#"'\`]|$)`, "m"),
+    ];
+    return patterns.some((re) => re.test(result.stdout));
+  } catch {
+    return false;
+  }
 }
 
 /**
