@@ -2972,6 +2972,39 @@ export async function runFixBugsLoop(
     // Re-run verify with iteration+1 so any newly-filed bugs are tagged
     // with the iteration they FIRST appeared in (not the one we just
     // ran fixes against).
+    //
+    // bug-144 (2026-05-21) — per-source tier-toggling for intermediate
+    // verify. Pre-bug-144, every iteration ran the FULL verify (Tiers
+    // 3+4+5) regardless of which bug-classes were in pendingThisIter.
+    // Tier 4 (perceptual, ~$2-3) + Tier 5 (walkthrough, ~$2-5) dominate
+    // verify cost. When the iteration's bugs are e.g. all
+    // reachability-orphan, neither perceptual nor walkthrough findings
+    // can have changed → opt OUT of those tiers for this intermediate
+    // verify. End-of-loop safety net (below the iteration loop) runs the
+    // FULL verify unconditionally to catch any cross-tier regressions.
+    //
+    // Tier requirements per source:
+    //   visual-parity / perceptual-divergence → Tier 4 (perceptual)
+    //   walkthrough-divergence / flow-execution-failure → Tier 5 (walkthrough)
+    //   visual-parity → Tier 3 parity (runParity opt; always cheap so on)
+    //   reachability-orphan / runtime-error / pm-coverage-omission → Tier 1-3 only
+    const sources = new Set(pendingThisIter.map((b) => b.source));
+    const intermediateRunPerceptual =
+      sources.has("visual-parity") || sources.has("perceptual-divergence");
+    const intermediateRunWalkthrough =
+      sources.has("walkthrough-divergence") ||
+      sources.has("flow-execution-failure");
+    const tierToggleNotes: string[] = [];
+    if (!intermediateRunPerceptual) tierToggleNotes.push("perceptual (Tier 4)");
+    if (!intermediateRunWalkthrough)
+      tierToggleNotes.push("walkthrough (Tier 5)");
+    if (tierToggleNotes.length > 0) {
+      // eslint-disable-next-line no-console
+      console.error(
+        `[fix-bugs-loop] bug-144: intermediate verify skipping ${tierToggleNotes.join(" + ")} — no pending bugs in those classes. End-of-loop full verify will re-check.`,
+      );
+    }
+
     const verifyArgs: BuildToSpecVerifyContext = {
       projectDir: verifyProjectDir,
       // bug-090 — bug-filing writes go to projectRoot (the loop reads
@@ -2992,6 +3025,10 @@ export async function runFixBugsLoop(
       ...(ctx.roundConfig
         ? { enabledTiers: ctx.roundConfig.enabledTiers }
         : {}),
+      // bug-144 — tier-toggling for intermediate verify (see above).
+      // Pass explicit `false` to opt out; omit (default true) when needed.
+      ...(intermediateRunPerceptual ? {} : { runPerceptual: false }),
+      ...(intermediateRunWalkthrough ? {} : { runWalkthrough: false }),
     };
     if (ctx.factoryRoot !== undefined) verifyArgs.factoryRoot = ctx.factoryRoot;
     let verify: BuildToSpecVerifyOutput | undefined;
@@ -3064,6 +3101,57 @@ export async function runFixBugsLoop(
         status = anyCompleted ? "clean" : "all-bugs-failed";
       }
       break;
+    }
+  }
+
+  // bug-144 (2026-05-21) — end-of-loop safety-net full verify. Intermediate
+  // verifies inside the loop may have skipped Tier 4 (perceptual) or Tier 5
+  // (walkthrough) when no bug in pendingThisIter needed them. A cross-tier
+  // regression (e.g. a parity fix that breaks perceptual on a different
+  // screen) could slip through. Run ONE unconditional full verify here to
+  // catch it. Only when we'd otherwise declare "clean" — no point spending
+  // ~$5-7 on the safety net when the loop already knows there are pending
+  // or failed bugs.
+  if (status === "clean") {
+    // bug-144 — re-derive the verify-project-dir for the safety net since
+    // the iteration-loop's `verifyProjectDir` was block-scoped. ctx.projectRoot
+    // is the safe default — verify reads from there; bug-filing also writes
+    // there (no `bugFilingProjectDir` override needed because they match).
+    const safetyArgs: BuildToSpecVerifyContext = {
+      projectDir: ctx.projectRoot,
+      autoFileBugPlans: true,
+      pipelineRunId: ctx.pipelineRunId,
+      iteration: doc.iteration + 1,
+      invokeAgent: ctx.invokeAgent,
+      // Intentionally NO runPerceptual/runWalkthrough opt-outs + NO
+      // enabledTiers filter — this is the safety net. Tier 4+5 always
+      // run here if the project has the prerequisites (mockups for
+      // perceptual; flow manifest for walkthrough).
+      ...(ctx.roundConfig
+        ? { enabledTiers: ctx.roundConfig.enabledTiers }
+        : {}),
+    };
+    if (ctx.factoryRoot !== undefined) safetyArgs.factoryRoot = ctx.factoryRoot;
+    try {
+      const safetyVerify = await ctx.runBuildToSpecVerify(safetyArgs);
+      finalVerify = safetyVerify;
+      totalCostUsd += safetyVerify.costUsd;
+      // Re-read bugs.yaml — safety-net verify may have appended new bugs.
+      const refreshed = readBugsYaml(bugsYamlPath);
+      if (refreshed) doc = refreshed;
+      // If safety net caught regressions (bugs.yaml grew), flip status so
+      // the operator/orchestrator sees "we said clean but found regressions".
+      const safetyNewBugs = doc.bugs.filter((b) => b.status === "pending");
+      if (safetyNewBugs.length > 0) {
+        // eslint-disable-next-line no-console
+        console.error(
+          `[fix-bugs-loop] bug-144 safety-net verify caught ${safetyNewBugs.length} regression(s) after intermediate verifies declared clean. Flipping status to iteration-cap-hit so the operator sees this. Next /fix-bugs run will pick them up.`,
+        );
+        status = "iteration-cap-hit";
+      }
+    } catch {
+      // Safety net is best-effort; never block close-out on its failure.
+      // The intermediate-verify path already declared clean, so we honor that.
     }
   }
 

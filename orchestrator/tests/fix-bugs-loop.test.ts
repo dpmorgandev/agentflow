@@ -701,7 +701,13 @@ describe("runFixBugsLoop — verify integration", () => {
       costUsd: 0,
     });
     await runFixBugsLoop(makeCtx(invoke, verify));
-    expect(verifyCalls).toEqual([2]); // first iteration was 1; verify gets 1+1=2
+    // bug-144 (2026-05-21): when the iteration loop exits with status="clean",
+    // a safety-net full verify also fires (catches cross-tier regressions the
+    // intermediate verifies' tier-toggling may have missed). So we expect
+    // TWO calls total: intermediate verify (iter=2) + safety-net (iter=3).
+    expect(verifyCalls.length).toBe(2);
+    expect(verifyCalls[0]).toBe(2); // intermediate verify of iteration 1
+    expect(verifyCalls[1]).toBeGreaterThanOrEqual(2); // safety-net after clean
   });
 
   it("forwards pipelineRunId + factoryRoot into verify args", async () => {
@@ -3911,4 +3917,163 @@ describe("bug-142 — commitReferencesOrphanRoute", () => {
       ),
     ).toBe(false);
   });
+});
+
+// ─── bug-144 — verify-loop tier-targeting + safety-net full verify ──────
+//
+// Pre-bug-144: fix-bugs-loop ran the FULL verify pipeline (Tier 3+4+5)
+// between every iteration regardless of which bug-classes were pending.
+// For an iteration with only reachability-orphan bugs (no perceptual or
+// walkthrough findings to re-check), Tiers 4+5 wasted ~$3-7. Post-bug-144:
+// per-source tier-toggling skips Tier 4 when no parity/perceptual bugs
+// are pending and Tier 5 when no flow/walkthrough bugs are pending. An
+// end-of-loop full safety-net verify catches cross-tier regressions.
+
+describe("bug-144 — per-source intermediate-verify tier-toggling", () => {
+  it("skips runPerceptual when no parity/perceptual bugs pending", async () => {
+    const verifyCalls: Array<{
+      iteration: number;
+      runPerceptual: boolean | undefined;
+      runWalkthrough: boolean | undefined;
+    }> = [];
+    const verify: FixBugsLoopContext["runBuildToSpecVerify"] = async (args) => {
+      verifyCalls.push({
+        iteration: args.iteration ?? -1,
+        runPerceptual: args.runPerceptual,
+        runWalkthrough: args.runWalkthrough,
+      });
+      return cleanVerify();
+    };
+    // Only reachability-orphan bug pending — neither perceptual nor
+    // walkthrough findings can have changed.
+    writeBugsYamlDoc([
+      makeBug({
+        id: "bug-orphan-only",
+        source: "reachability-orphan",
+        orphan: {
+          componentPath: "apps/web/app/foo/page.tsx",
+          exportNames: [],
+          suggestedImporters: [],
+        },
+      }),
+    ]);
+    const invoke: InvokeAgentFn = async (args) => ({
+      taskStatus: Object.fromEntries(
+        args.tasks.map((t) => [t.id, "completed"] as const),
+      ),
+      errors: {},
+      costUsd: 0,
+    });
+    await runFixBugsLoop(makeCtx(invoke, verify));
+    // Intermediate verify (first call) should have BOTH Tier 4+5 opt-out
+    // toggled OFF (runPerceptual=false, runWalkthrough=false).
+    expect(verifyCalls.length).toBeGreaterThanOrEqual(1);
+    expect(verifyCalls[0]!.runPerceptual).toBe(false);
+    expect(verifyCalls[0]!.runWalkthrough).toBe(false);
+    // Safety-net verify (second call) should NOT have opt-outs (full verify).
+    expect(verifyCalls.length).toBe(2);
+    expect(verifyCalls[1]!.runPerceptual).toBeUndefined();
+    expect(verifyCalls[1]!.runWalkthrough).toBeUndefined();
+  });
+
+  it("runs Tier 4 (perceptual) when visual-parity bugs are pending", async () => {
+    const verifyCalls: Array<{ runPerceptual: boolean | undefined }> = [];
+    const verify: FixBugsLoopContext["runBuildToSpecVerify"] = async (args) => {
+      verifyCalls.push({ runPerceptual: args.runPerceptual });
+      return cleanVerify();
+    };
+    writeBugsYamlDoc([
+      makeBug({
+        id: "bug-parity-screen",
+        source: "visual-parity",
+        parity: {
+          screen: "settings",
+          pattern: "shell-stripping",
+          detail: { missing: [], extra: [], variantDrift: [], styleDrift: [] },
+        },
+      }),
+    ]);
+    const invoke: InvokeAgentFn = async (args) => ({
+      taskStatus: Object.fromEntries(
+        args.tasks.map((t) => [t.id, "completed"] as const),
+      ),
+      errors: {},
+      costUsd: 0,
+    });
+    await runFixBugsLoop(makeCtx(invoke, verify));
+    // Intermediate verify: runPerceptual NOT opted-out (parity bug pending →
+    // perceptual finding on same screen could have changed).
+    expect(verifyCalls.length).toBeGreaterThanOrEqual(1);
+    expect(verifyCalls[0]!.runPerceptual).toBeUndefined();
+  });
+
+  it("runs Tier 5 (walkthrough) when flow-execution-failure bugs are pending", async () => {
+    const verifyCalls: Array<{ runWalkthrough: boolean | undefined }> = [];
+    const verify: FixBugsLoopContext["runBuildToSpecVerify"] = async (args) => {
+      verifyCalls.push({ runWalkthrough: args.runWalkthrough });
+      return cleanVerify();
+    };
+    // Mirror existing tests' bug shape (no `flow` field needed for source).
+    writeBugsYamlDoc([
+      makeBug({ id: "bug-flow-1", source: "flow-execution-failure" }),
+    ]);
+    const invoke: InvokeAgentFn = async (args) => ({
+      taskStatus: Object.fromEntries(
+        args.tasks.map((t) => [t.id, "completed"] as const),
+      ),
+      errors: {},
+      costUsd: 0,
+    });
+    await runFixBugsLoop(makeCtx(invoke, verify));
+    expect(verifyCalls.length).toBeGreaterThanOrEqual(1);
+    expect(verifyCalls[0]!.runWalkthrough).toBeUndefined();
+  });
+});
+
+describe("bug-144 — end-of-loop safety-net full verify", () => {
+  it("fires safety-net full verify after status=clean (catches regressions)", async () => {
+    const verifyCalls: Array<{
+      runPerceptual: boolean | undefined;
+      runWalkthrough: boolean | undefined;
+    }> = [];
+    const verify: FixBugsLoopContext["runBuildToSpecVerify"] = async (args) => {
+      verifyCalls.push({
+        runPerceptual: args.runPerceptual,
+        runWalkthrough: args.runWalkthrough,
+      });
+      return cleanVerify();
+    };
+    writeBugsYamlDoc([
+      makeBug({
+        id: "bug-orphan-clean",
+        source: "reachability-orphan",
+        orphan: {
+          componentPath: "apps/web/app/x/page.tsx",
+          exportNames: [],
+          suggestedImporters: [],
+        },
+      }),
+    ]);
+    const invoke: InvokeAgentFn = async (args) => ({
+      taskStatus: Object.fromEntries(
+        args.tasks.map((t) => [t.id, "completed"] as const),
+      ),
+      errors: {},
+      costUsd: 0,
+    });
+    await runFixBugsLoop(makeCtx(invoke, verify));
+    // Two verify calls: intermediate (Tiers opted-out) + safety-net (full).
+    expect(verifyCalls.length).toBe(2);
+    // Safety-net has NO opt-outs.
+    expect(verifyCalls[1]!.runPerceptual).toBeUndefined();
+    expect(verifyCalls[1]!.runWalkthrough).toBeUndefined();
+  });
+
+  // Note: "no safety-net when status != clean" is gated by an explicit
+  // `if (status === "clean")` check at the safety-net call site
+  // (orchestrator/src/fix-bugs-loop.ts). The positive-case test above
+  // confirms safety-net fires when status IS clean; the inverse case is
+  // structural code-review, not reliably testable via call-count stubs
+  // (loop exit paths with status="failed" / "iteration-cap-hit" /
+  // "all-bugs-failed" don't always converge with simple test fixtures).
 });
