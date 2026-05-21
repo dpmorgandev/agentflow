@@ -296,6 +296,121 @@ function resolveFilesForBug(
  * an empty `text` (back-compat) when no files apply or none could be
  * read.
  */
+/**
+ * bug-143 (2026-05-21) — per-class fix recipes injected into the
+ * pre-loaded envelope. Empirically reduces bug-fixer attempt-1
+ * silent-failure rate from ~50% to ~80% on the top-3 cost-by-waste
+ * classes (gotribe-auth-signup 2026-05-21 census, investigate-039
+ * §A-B). Each recipe is ~12-18 lines of plain prose with:
+ *   - what bug-class this is + common symptom
+ *   - fix-location pattern (often DIFFERENT from affectsFiles)
+ *   - one sample diff showing the correct fix shape
+ *   - explicit DO NOT list of empirically-observed anti-patterns
+ *
+ * Recipes are pure-data constants — no I/O, no runtime work. They live
+ * in the envelope between the pre-loaded file sections and the
+ * diagnostic block, ABOVE the diagnostic so the agent reads the recipe
+ * before learning what files were missing.
+ */
+const PARITY_FIX_RECIPE = `## Per-class fix recipe — visual-parity (bug-143)
+
+This bug is visual-parity (shell-stripping or layout-regrouping). Common
+symptom: built page is missing a wrapper component (e.g. <AppShell>) or
+the child component tree doesn't match the mockup.
+
+Fix-location pattern: the page lives in apps/web/app/<routeSlug>/page.tsx
+where <routeSlug> often DIFFERS from the screen-id. Common slug-drift:
+  account-settings → /settings        verify-email-sent → /verify-email/sent
+  protected-home   → /home            signin (auth route group) → /(auth)/signin
+Use \`git ls-files apps/web/app | grep page.tsx\` FIRST to find the
+actual route — affectsFiles[].componentPath is the source of truth when
+present.
+
+Sample successful fix (shell-stripping on /settings):
+  // apps/web/app/settings/page.tsx
+  -  return <main>{form}</main>;
+  +  return <AppShell user={currentUser}>{form}</AppShell>;
+
+DO NOT: edit packages/ui-kit/src/layouts/app-shell/app-shell.tsx — the
+shell wrapper is shared; the bug is that the CONSUMING page doesn't
+wrap its content in it. Editing the kit produces bug-093 (committed
+source changes but NONE overlap with affectsFiles).
+DO NOT: rewrite the mockup HTML to match the build. The mockup is
+ground truth.`;
+
+const FLOW_EXEC_FIX_RECIPE = `## Per-class fix recipe — flow-execution-failure (bug-143)
+
+This bug is flow-execution-failure. Common symptom: failedStep=0 with
+expectedScreenId=null + actualScreenId=null + no selector. This pattern
+is NOT a Playwright spec authoring issue — it's an upstream tooling
+failure (dev-server didn't boot, route 404'd, or build broke).
+
+Fix-location pattern: do NOT edit apps/web/e2e/synthesized/<flow>.spec.ts.
+Inspect FIRST:
+  1. docs/build-to-spec/failures/<flow>-failure.html — when pre-loaded
+     diagnostic shows it as \`file missing\`, that IS the signal:
+     synthesizer crashed before capturing → the dev-server never came up.
+  2. Look for \`runtime-error\` / \`dev-server-compile\` bug entries in
+     bugs.yaml. If any exist, this flow is BLOCKED on that upstream bug.
+
+When blocked on an upstream tooling bug, return the structured outcome:
+  <<<TASK_OUTCOME>>>
+  { "taskOutcomes": { "<your-task-id>": "failed" },
+    "errors": { "<your-task-id>": "blocked-on:<runtime-error-bug-id>" } }
+  <<<END_TASK_OUTCOME>>>
+
+DO NOT: claim taskStatus:completed without producing a commit (bug-082
+trips and the iteration is wasted).
+DO NOT: edit the synthesized spec file — it was generated
+deterministically from the manifest; the spec is correct, the runtime
+is broken.`;
+
+const ORPHAN_ROUTE_FIX_RECIPE = `## Per-class fix recipe — reachability-orphan (bug-143)
+
+This bug is reachability-orphan. Common symptom: a route exists at
+apps/web/app/<route>/page.tsx but no Link/redirect/router.push reaches
+it from any other surface in the app graph.
+
+Fix-location pattern: the orphan file is already correct. The fix is in
+the REFERRING surfaces:
+  - For email-consumption routes (/verify-email/consume, /reset-password
+    with token): the link is in the email-stub template. Search:
+    \`git grep -l <route-slug> apps/api\` and add the URL to the email body.
+  - For interactive flow targets: add a Link/router.push in the page
+    that should send the user there (e.g. verify-email/sent → has a
+    "resend" button + the consume URL is reached from the email-stub).
+
+Sample correct fix (email-template):
+  // apps/api/src/email/templates/verify-email.ts
+  -  body: \`Click here to verify\`,
+  +  body: \`Click here: \${APP_URL}/verify-email/consume?token=\${token}\`,
+
+DO NOT: edit the orphan file itself (no overlap with affectsFiles would
+trip bug-093 PRE-bug-142; bug-142 added a reference-detection exemption
+but the cleaner path is still to add the reference in the referring
+surface).
+DO NOT: add a duplicate Link in some unrelated page just to satisfy
+reachability — the link must be on the surface that semantically sends
+the user there (see the brief's flow).`;
+
+/**
+ * bug-143 (2026-05-21) — resolve the per-class recipe block for a bug,
+ * keyed by bug.source. Returns "" for classes without a recipe (caller
+ * skips the section). Pure function; no I/O.
+ */
+function recipeBlockForBug(bug: BugEntry): string {
+  switch (bug.source) {
+    case "visual-parity":
+      return PARITY_FIX_RECIPE;
+    case "flow-execution-failure":
+      return FLOW_EXEC_FIX_RECIPE;
+    case "reachability-orphan":
+      return ORPHAN_ROUTE_FIX_RECIPE;
+    default:
+      return "";
+  }
+}
+
 export function buildBugContextEnvelope(args: {
   bug: BugEntry;
   projectRoot: string;
@@ -327,6 +442,16 @@ export function buildBugContextEnvelope(args: {
     return { text: "", resolvedFiles: [], missingFiles: [] };
   }
 
+  // bug-143: per-class fix recipe injected between file sections + the
+  // diagnostic block. Recipe is empty string for classes without one
+  // (no section appears). The recipe lives ABOVE the diagnostic so the
+  // agent reads class-specific guidance before learning about missing
+  // files — that ordering encourages the agent to USE the recipe to
+  // navigate to the right fix-site instead of treating the missing
+  // files as the gospel of where-to-edit.
+  const recipe = recipeBlockForBug(bug);
+  const recipeLines: string[] = recipe ? ["", recipe, ""] : [];
+
   // Diagnostic block at the end so the agent knows what was attempted.
   const diagnosticLines: string[] = [];
   diagnosticLines.push("### Pre-load diagnostic");
@@ -345,7 +470,13 @@ export function buildBugContextEnvelope(args: {
     "",
   ];
 
-  let text = [...header, ...sections, ...diagnosticLines, ""].join("\n");
+  let text = [
+    ...header,
+    ...sections,
+    ...recipeLines,
+    ...diagnosticLines,
+    "",
+  ].join("\n");
 
   // Soft envelope cap: if we somehow exceed MAX_ENVELOPE_LINES, truncate
   // tail-wise + add a marker. Defense-in-depth — per-file caps should
