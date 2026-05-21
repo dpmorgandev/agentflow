@@ -650,3 +650,141 @@ describe("buildBugContextEnvelope — systemic-fixer envelope (feat-070)", () =>
     expect(paths).not.toContain("apps/web/tailwind.config.ts");
   });
 });
+
+// ─── bug-143 — per-class fix recipes injected into envelope ──────────────
+//
+// Reduces bug-fixer attempt-1 silent-failure rate by giving the agent
+// class-specific guidance on fix-location patterns + sample correct fix
+// shapes + explicit DO-NOT lists. Empirical: ~50% → ~80% attempt-1
+// success on the 3 covered classes (parity, flow-execution, orphan).
+
+describe("buildBugContextEnvelope — bug-143 per-class recipes", () => {
+  it("injects PARITY recipe for visual-parity bugs", () => {
+    writeProjectFile(
+      "apps/web/app/settings/page.tsx",
+      "export default function() { return null; }\n",
+    );
+    const bug = makeBug({
+      id: "bug-parity-account-settings-shell-stripping",
+      source: "visual-parity",
+      summary: "shell stripped on /settings",
+      affectsFiles: ["apps/web/app/settings/page.tsx"],
+      parity: {
+        screen: "account-settings",
+        pattern: "shell-stripping",
+        detail: {
+          missing: ["AppShell"],
+          extra: [],
+          variantDrift: [],
+          styleDrift: [],
+        },
+      },
+    });
+    const envelope = buildBugContextEnvelope({ bug, projectRoot });
+    expect(envelope.text).toContain(
+      "Per-class fix recipe — visual-parity (bug-143)",
+    );
+    expect(envelope.text).toContain("Fix-location pattern");
+    expect(envelope.text).toContain("AppShell");
+    expect(envelope.text).toContain("DO NOT");
+  });
+
+  it("injects FLOW_EXEC recipe for flow-execution-failure bugs", () => {
+    writeProjectFile(
+      "apps/web/e2e/synthesized/flow-1.spec.ts",
+      `import { test } from "@playwright/test";\ntest("walk", async ({ page }) => { await page.goto("/"); });\n`,
+    );
+    writeProjectFile(
+      "docs/user-flows-manifest.json",
+      `{ "version": "1.0", "flows": [{ "id": "flow-1", "name": "x", "steps": [] }] }`,
+    );
+    const bug = makeBug({
+      id: "bug-flow-flow-1-walks-8-interaction",
+      source: "flow-execution-failure",
+      summary: "flow-1 fails at step 0",
+      flow: {
+        flowId: "flow-1",
+        flowName: "first walk",
+        step: 0,
+        fromScreenId: null,
+        expectedScreenId: null,
+        actualScreenId: null,
+        selector: null,
+        screenshotPath: null,
+        htmlDumpPath: null,
+        primaryCause: "dev-server-not-responding",
+      },
+    });
+    const envelope = buildBugContextEnvelope({ bug, projectRoot });
+    expect(envelope.text).toContain(
+      "Per-class fix recipe — flow-execution-failure (bug-143)",
+    );
+    expect(envelope.text).toContain("blocked-on:");
+    expect(envelope.text).toContain("dev-server didn't boot");
+  });
+
+  it("injects ORPHAN_ROUTE recipe for reachability-orphan bugs", () => {
+    writeProjectFile(
+      "apps/web/app/reset-password/page.tsx",
+      "export default function() { return null; }\n",
+    );
+    const bug = makeBug({
+      id: "bug-orphan-route-reset-password",
+      source: "reachability-orphan",
+      summary: "Route /reset-password not referenced",
+      affectsFiles: ["apps/web/app/reset-password/page.tsx"],
+      orphan: {
+        componentPath: "apps/web/app/reset-password/page.tsx",
+        exportNames: [],
+        suggestedImporters: [],
+      },
+    });
+    const envelope = buildBugContextEnvelope({ bug, projectRoot });
+    expect(envelope.text).toContain(
+      "Per-class fix recipe — reachability-orphan (bug-143)",
+    );
+    expect(envelope.text).toContain("email-stub template");
+    expect(envelope.text).toContain("DO NOT: edit the orphan file itself");
+  });
+
+  it("does NOT inject any recipe for perceptual-divergence (no recipe yet)", () => {
+    writeProjectFile(
+      "apps/web/app/signup/page.tsx",
+      "export default function() { return null; }\n",
+    );
+    const bug = makeBug({
+      id: "bug-perceptual-signup",
+      source: "perceptual-divergence",
+      summary: "perceptual divergence on signup screen",
+      affectsFiles: ["apps/web/app/signup/page.tsx"],
+    });
+    const envelope = buildBugContextEnvelope({ bug, projectRoot });
+    expect(envelope.text).not.toContain("Per-class fix recipe");
+  });
+
+  it("places the recipe BETWEEN file sections and the diagnostic block", () => {
+    writeProjectFile(
+      "apps/web/app/reset-password/page.tsx",
+      "export default function() { return null; }\n",
+    );
+    const bug = makeBug({
+      id: "bug-orphan-route-reset-password",
+      source: "reachability-orphan",
+      summary: "Route /reset-password not referenced",
+      affectsFiles: ["apps/web/app/reset-password/page.tsx"],
+      orphan: {
+        componentPath: "apps/web/app/reset-password/page.tsx",
+        exportNames: [],
+        suggestedImporters: [],
+      },
+    });
+    const envelope = buildBugContextEnvelope({ bug, projectRoot });
+    const text = envelope.text;
+    const headerIdx = text.indexOf("## Pre-loaded bug context");
+    const recipeIdx = text.indexOf("Per-class fix recipe");
+    const diagnosticIdx = text.indexOf("### Pre-load diagnostic");
+    expect(headerIdx).toBeGreaterThanOrEqual(0);
+    expect(recipeIdx).toBeGreaterThan(headerIdx);
+    expect(diagnosticIdx).toBeGreaterThan(recipeIdx);
+  });
+});
