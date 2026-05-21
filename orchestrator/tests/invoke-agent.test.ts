@@ -5535,7 +5535,9 @@ describe("invokeAgent — bug-139 reviewer emits ReviewerOutput", () => {
     expect(calls).toHaveLength(1);
     const prompt = calls[0]!.prompt;
     // Backend-builder dispatches retain the universal basic-shape example.
-    expect(prompt).toContain('"scaffold-next-app": "completed"');
+    // bug-141: example now uses the dispatched task-id (task1.id === "t1")
+    // instead of the literal "scaffold-next-app" placeholder.
+    expect(prompt).toContain('"t1": "completed"');
     expect(prompt).not.toContain("overallVerdict");
   });
 });
@@ -5784,5 +5786,177 @@ describe("invokeAgent — bug-140 tester emits TesterOutput", () => {
     // Legacy basic-shape lacks genuineProductBugs[] → bug-121 routing dark
     // (documented pre-bug-140 behavior the new prompt example steers away from).
     expect(result.genuineProductBugs).toBeUndefined();
+  });
+});
+
+// ─── bug-141 placeholder-literal in tester sentinel + parse fallback ────
+//
+// Pre-bug-141 the tester/reviewer sentinel example contained literal
+// placeholder strings like `<your-tester-task-id>`. Empirical: Sonnet 4.6
+// copied the placeholder VERBATIM into the output 3× on
+// gotribe-auth-signup feat-account-settings. translateOutcomes saw
+// rawOutcomes was truthy (so bug-140's rich-shape backfill was skipped) +
+// the placeholder key didn't match the dispatched task-id → "agent did
+// not report outcome" 3× → cap exhausted.
+//
+// Fix: (1) use the actual args.tasks[0].id in the prompt example; (2)
+// extend translateOutcomes' rich-shape backfill to also fire when
+// rawOutcomes has zero overlap with the dispatched task-ids.
+
+describe("invokeAgent — bug-141 placeholder-literal + rich-shape backfill", () => {
+  function setupYaml(): void {
+    writeFileSync(
+      globalYaml,
+      `defaults:\n  build: claude-sonnet-4-6\nagents:\n  backend-builder: { tier: build, effort: medium, budgetUsd: 2 }\n  tester: { tier: build, effort: medium, budgetUsd: 2 }\n  reviewer: { tier: build, effort: medium, budgetUsd: 2 }\n`,
+    );
+  }
+
+  it("buildAgentPrompt uses actual args.tasks[0].id in sentinel example (not placeholder)", async () => {
+    setupYaml();
+    const budget = mkBudget();
+    const queryFn = makeFakeQuery(() => ({
+      subtype: "success",
+      structured_output: {
+        taskOutcomes: { "account-settings-edge-tests": "completed" },
+      },
+      total_cost_usd: 0.1,
+    }));
+    const invoke = createInvokeAgent({
+      projectRoot,
+      budget,
+      flags: [],
+      queryFn,
+      modelConfigOverride: {
+        globalPath: globalYaml,
+        projectPath: join(projectRoot, "no-project.yaml"),
+      },
+    });
+    const customTesterTask: Task = {
+      id: "account-settings-edge-tests",
+      agent: "tester",
+      depends_on: [],
+      skills: [],
+      status: "pending",
+      screens: [],
+    };
+    await invoke({
+      agent: "tester",
+      cwd: join(projectRoot, ".claude", "worktrees", "feat-auth-x"),
+      featureContext: featContext,
+      tasks: [customTesterTask],
+    });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const calls = (queryFn as any).calls as Array<{ prompt: string }>;
+    const prompt = calls[0]!.prompt;
+    // bug-141: the example should contain the actual task-id, not a literal
+    // placeholder string the agent might copy verbatim.
+    expect(prompt).toContain('"account-settings-edge-tests"');
+    expect(prompt).not.toContain('"<your-tester-task-id>"');
+    expect(prompt).not.toContain('"<your-review-task-id>"');
+  });
+
+  it("translateOutcomes rich-shape backfill fires when taskOutcomes has only placeholder key (no overlap with dispatched)", async () => {
+    setupYaml();
+    const budget = mkBudget();
+    // Simulate the empirical bug: tester emits TesterOutput-shape but with
+    // a wrong/placeholder key in taskOutcomes. genuineProductBugs[] IS
+    // populated → rich-shape backfill should derive failed.
+    const queryFn = makeFakeQuery(() => ({
+      subtype: "success",
+      structured_output: {
+        success: false,
+        featureId: "feat-auth-x",
+        testsWritten: { edgeCase: 5, integration: 0, e2e: 0 },
+        testFilesWritten: ["apps/api/x.test.ts"],
+        testsRun: { total: 5, passed: 3, failed: 2 },
+        coverageTotal: 80.0,
+        coverageBuilderOnly: 60.0,
+        policyCheck: "fail",
+        genuineProductBugs: [
+          {
+            taskId: "x-builder-task",
+            builderAgent: "backend-builder",
+            testFile: "apps/api/x.test.ts",
+            testName: "X validates Y",
+            failureMessage: "expected Y but got Z",
+          },
+        ],
+        enrichmentSuggestion: [],
+        headSha: null,
+        warnings: [],
+        // Wrong key — placeholder literally copied.
+        taskOutcomes: { "<your-tester-task-id>": "failed" },
+        errors: { "<your-tester-task-id>": "wrong key" },
+      },
+      total_cost_usd: 0.3,
+    }));
+    const invoke = createInvokeAgent({
+      projectRoot,
+      budget,
+      flags: [],
+      queryFn,
+      modelConfigOverride: {
+        globalPath: globalYaml,
+        projectPath: join(projectRoot, "no-project.yaml"),
+      },
+    });
+    const result = await invoke({
+      agent: "tester",
+      cwd: join(projectRoot, ".claude", "worktrees", "feat-auth-x"),
+      featureContext: featContext,
+      tasks: [testerTask],
+    });
+    // bug-141: backfill should derive failed (not "agent did not report
+    // outcome") + populate the correct task-id.
+    expect(result.taskStatus["X-tester-tests"]).toBe("failed");
+    expect(result.errors["X-tester-tests"]).toContain("genuineProductBug");
+    // genuineProductBugs should also be on the result (via parseGenuineProductBugs).
+    expect(result.genuineProductBugs).toHaveLength(1);
+  });
+
+  it("translateOutcomes preserves matching-key behavior (no false-positive backfill when taskOutcomes IS correct)", async () => {
+    setupYaml();
+    const budget = mkBudget();
+    const queryFn = makeFakeQuery(() => ({
+      subtype: "success",
+      structured_output: {
+        // Tester emits RICH shape with CORRECT inline taskOutcomes.
+        success: true,
+        featureId: "feat-auth-x",
+        testsWritten: { edgeCase: 5, integration: 0, e2e: 0 },
+        testFilesWritten: ["apps/api/x.test.ts"],
+        testsRun: { total: 5, passed: 5, failed: 0 },
+        coverageTotal: 95.0,
+        coverageBuilderOnly: 80.0,
+        policyCheck: "pass",
+        genuineProductBugs: [],
+        enrichmentSuggestion: [],
+        headSha: null,
+        warnings: [],
+        // Correct key.
+        taskOutcomes: { "X-tester-tests": "completed" },
+        errors: {},
+      },
+      total_cost_usd: 0.3,
+    }));
+    const invoke = createInvokeAgent({
+      projectRoot,
+      budget,
+      flags: [],
+      queryFn,
+      modelConfigOverride: {
+        globalPath: globalYaml,
+        projectPath: join(projectRoot, "no-project.yaml"),
+      },
+    });
+    const result = await invoke({
+      agent: "tester",
+      cwd: join(projectRoot, ".claude", "worktrees", "feat-auth-x"),
+      featureContext: featContext,
+      tasks: [testerTask],
+    });
+    // Correct task-id present → use it directly (NOT the backfill).
+    expect(result.taskStatus["X-tester-tests"]).toBe("completed");
+    expect(result.errors["X-tester-tests"]).toBeUndefined();
   });
 });
