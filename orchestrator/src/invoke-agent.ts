@@ -2484,6 +2484,16 @@ function buildAgentPrompt(
   // — tester literally wrote "Genuine product bug: middleware.ts:23 uses
   // 'from' instead of 'next'" in errors 3 times, never populated the
   // structured field, retry-cap exhausted, feature failed.
+  // bug-141 (2026-05-21) — use ACTUAL dispatched task-ids in the sentinel
+  // example, not placeholder strings like `<your-tester-task-id>`. Empirical
+  // case: gotribe-auth-signup feat-account-settings 2026-05-21 — Sonnet 4.6
+  // tester emitted `taskOutcomes: { "<your-tester-task-id>": "failed" }` 3
+  // times in a row (literal placeholder copied into output). translateOutcomes
+  // saw rawOutcomes was truthy (skipped bug-140's rich-shape backfill) +
+  // didn't find the actual task-id → "agent did not report outcome" → cap
+  // exhausted → feature failed. Using the agent's own task-id in the example
+  // makes the substitution unambiguous.
+  const exampleTaskId = args.tasks[0]?.id ?? "your-task-id";
   let sentinelExample: string;
   let sentinelContractDescription: string;
   if (agent === "reviewer") {
@@ -2494,7 +2504,7 @@ function buildAgentPrompt(
       `"a11y": {"status":"pass"}, "performance": {"status":"pass"}, ` +
       `"brief-delivery": {"status":"pass"} }, "overallVerdict": "approved", ` +
       `"issuesFound": [], "retryTargets": [], "toolsUsed": [], "headSha": null, ` +
-      `"warnings": [], "taskOutcomes": { "<your-review-task-id>": "completed" }, ` +
+      `"warnings": [], "taskOutcomes": { "${exampleTaskId}": "completed" }, ` +
       `"errors": {} }`;
     sentinelContractDescription = `return a final ReviewerOutput JSON (per @repo/orchestrator-contracts) — see reviewer.md §"Return JSON" for the full shape including dimensions, overallVerdict, retryTargets[], and the OPTIONAL taskOutcomes / errors fields (bug-139)`;
   } else if (agent === "tester") {
@@ -2508,11 +2518,11 @@ function buildAgentPrompt(
       `"testName": "X validates Y", "failureMessage": "expected Y but got Z", ` +
       `"likelyCause": "X uses 'from' but spec requires 'next'" }], ` +
       `"enrichmentSuggestion": [], "headSha": null, "warnings": [], ` +
-      `"taskOutcomes": { "<your-tester-task-id>": "failed" }, ` +
-      `"errors": { "<your-tester-task-id>": "<one-line summary mirroring genuineProductBugs[0]>" } }`;
+      `"taskOutcomes": { "${exampleTaskId}": "failed" }, ` +
+      `"errors": { "${exampleTaskId}": "<one-line summary mirroring genuineProductBugs[0]>" } }`;
     sentinelContractDescription = `return a final TesterOutput JSON (per @repo/orchestrator-contracts) — see tester.md §"Return JSON" for the full shape. When you flag a real product bug, populate the structured genuineProductBugs[] array (NOT just the errors field) — the bug-121 routing in feature-graph.ts requires the structured field to route the bug back to the originating builder. Pre-bug-140 the routing was silently dark because testers put bug narrative in errors[] instead. The OPTIONAL taskOutcomes / errors fields satisfy translateOutcomes' per-task accounting alongside the rich shape`;
   } else {
-    sentinelExample = `{ "taskOutcomes": { "scaffold-next-app": "completed" }, "errors": {} }`;
+    sentinelExample = `{ "taskOutcomes": { "${exampleTaskId}": "completed" }, "errors": {} }`;
     sentinelContractDescription =
       `return a final JSON message with shape: ` +
       `{ "taskOutcomes": { "<task-id>": "completed" | "failed", ... }, ` +
@@ -2933,8 +2943,18 @@ function translateOutcomes(
   // so reviewers may emit them inline; if present, the legacy fallback below
   // wins. This branch only fires when taskOutcomes is absent AND
   // overallVerdict is present.
+  // bug-139 (2026-05-20) — ReviewerOutput-shape detection.
+  // bug-141 (2026-05-21) — also fire when rawOutcomes is present but has zero
+  // overlap with the dispatched task-ids (e.g. reviewer copied a placeholder
+  // string into taskOutcomes). Same symptom + fix as the tester branch below.
+  const reviewerHasMatchingTaskId =
+    rawOutcomes !== null &&
+    tasks.some((t) => {
+      const val = rawOutcomes[t.id];
+      return val === "completed" || val === "failed";
+    });
   if (
-    !rawOutcomes &&
+    (!rawOutcomes || !reviewerHasMatchingTaskId) &&
     (obj.overallVerdict === "approved" ||
       obj.overallVerdict === "needs-revision" ||
       obj.overallVerdict === "blocked")
@@ -2962,11 +2982,27 @@ function translateOutcomes(
   // routing branch. Heuristic:
   //   success === false OR genuineProductBugs.length > 0 → all tasks failed
   //   success === true AND no bugs                       → all tasks completed
+  //
+  // bug-141 (2026-05-21) — extended to ALSO fire when taskOutcomes is
+  // present but doesn't contain ANY of the dispatched task-ids. Empirical:
+  // when the tester literally copied "<your-tester-task-id>" placeholder
+  // into the JSON (3× on gotribe-auth-signup feat-account-settings), the
+  // pre-bug-141 check `!rawOutcomes` skipped this branch because rawOutcomes
+  // was truthy (had the placeholder key) but useless. Now the backfill ALSO
+  // fires when rawOutcomes has zero overlap with the dispatched task-ids
+  // (signal: agent emitted wrong keys → rich-shape signals are the right
+  // source of truth).
   const genuineBugsArr = Array.isArray(obj.genuineProductBugs)
     ? obj.genuineProductBugs
     : null;
+  const rawOutcomesHasNoMatchingTaskId =
+    rawOutcomes !== null &&
+    !tasks.some((t) => {
+      const val = rawOutcomes[t.id];
+      return val === "completed" || val === "failed";
+    });
   const hasTesterRichShape =
-    !rawOutcomes &&
+    (!rawOutcomes || rawOutcomesHasNoMatchingTaskId) &&
     (typeof obj.success === "boolean" ||
       genuineBugsArr !== null ||
       typeof obj.policyCheck === "string");
