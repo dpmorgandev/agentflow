@@ -237,7 +237,7 @@ Set `last_writing_agent: "tester"` when ≥1 commit. Re-validate via `validate-f
 
 ## Return JSON
 
-Emit `TesterOutput` per `@repo/orchestrator-contracts`:
+Emit `TesterOutput` per `@repo/orchestrator-contracts`. **The sentineled JSON the orchestrator extracts IS the TesterOutput** (per bug-140 — the universal dispatch template now shows the TesterOutput shape for your dispatches). Include `taskOutcomes` + `errors` inline so the orchestrator's task accounting works alongside bug-121's tester-driven retry routing:
 
 ```json
 {
@@ -250,10 +250,21 @@ Emit `TesterOutput` per `@repo/orchestrator-contracts`:
   "coverageBuilderOnly": 68.0,
   "policyCheck": "pass",
   "genuineProductBugs": [],
+  "enrichmentSuggestion": [],
   "headSha": "<sha>",
-  "warnings": []
+  "warnings": [],
+  "taskOutcomes": { "<your-tester-task-id>": "completed" },
+  "errors": {}
 }
 ```
+
+**Why `taskOutcomes` + `errors` are required on every emission (bug-140):** the orchestrator's `translateOutcomes` derives per-task status from `taskOutcomes` for its bookkeeping; the bug-121 tester-driven retry routing reads `genuineProductBugs[]` from the same JSON to know which builders to re-dispatch. Pre-bug-140, the tester emitted ONLY `{ taskOutcomes, errors }` (no rich TesterOutput fields), so `bug-121` routing was silently dark — the orchestrator fell back to legacy retry that re-dispatched the TESTER instead of the originating builder, exhausting the tester's counter and failing the feature even when the tester's `errors` field literally said "Genuine product bug: …". Smoking gun: gotribe-auth-signup 2026-05-21 feat-protected-home — tester wrote "Genuine product bug: middleware.ts:23 uses 'from' instead of 'next'" in `errors` 3 times, never populated the structured field, retry-cap exhausted, feature failed.
+
+**When you flag a genuine product bug**: populate the STRUCTURED `genuineProductBugs[]` field (see the example at the top of this prompt's §"Hard constraint" + the TesterOutput contract). The `errors` field is for one-line summaries; the structured field is what the orchestrator routes on. Both should mention the bug.
+
+When all tests pass + no bugs flagged: `success: true`, `taskOutcomes.<your-task-id>: "completed"`, `errors: {}`, `genuineProductBugs: []`.
+
+When you flag bugs: `success: false`, `taskOutcomes.<your-task-id>: "failed"`, `errors.<your-task-id>: "<one-line>"`, `genuineProductBugs: [{...}, ...]`.
 
 Orchestrator validates via `TesterOutput` before advancing `agent_sequence[]` (next agent: typically reviewer).
 

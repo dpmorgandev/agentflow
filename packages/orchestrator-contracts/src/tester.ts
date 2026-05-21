@@ -112,5 +112,25 @@ export const TesterOutput = z.object({
     .regex(/^[0-9a-f]{7,40}$/)
     .nullable(),
   warnings: z.array(z.string()).default([]),
+  /**
+   * bug-140 (2026-05-21) — sibling of bug-139's ReviewerOutput change.
+   * The orchestrator's universal dispatch template (buildAgentPrompt)
+   * appends a sentineled-JSON example showing `{ taskOutcomes, errors }`.
+   * Adding these fields to TesterOutput as OPTIONAL lets the tester emit
+   * ONE JSON that satisfies BOTH translateOutcomes (which needs
+   * taskOutcomes to derive per-task status) AND the bug-121 routing path
+   * (which needs the rich genuineProductBugs[] field to route bugs to
+   * builders). Without these fields, the tester was structurally forced
+   * to emit basic-shape only — leaving `genuineProductBugs[]` empty
+   * post-parse + the bug-121 routing path dark. Empirical motivator:
+   * gotribe-auth-signup feat-protected-home 2026-05-21 — tester wrote
+   * "Genuine product bug: middleware.ts:23 uses 'from' instead of 'next'"
+   * 3 times in errors, never populated the structured field, retry-cap
+   * exhausted, feature failed.
+   */
+  taskOutcomes: z
+    .record(z.string(), z.enum(["completed", "failed"]))
+    .optional(),
+  errors: z.record(z.string(), z.string()).optional(),
 });
 export type TesterOutput = z.infer<typeof TesterOutput>;

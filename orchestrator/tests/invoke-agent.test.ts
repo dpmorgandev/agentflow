@@ -5539,3 +5539,250 @@ describe("invokeAgent — bug-139 reviewer emits ReviewerOutput", () => {
     expect(prompt).not.toContain("overallVerdict");
   });
 });
+
+// ─── bug-140 tester emits TesterOutput, not basic shape ───────────────────
+//
+// Sibling of bug-139 for the tester. Pre-bug-140 the tester emitted
+// `{ taskOutcomes, errors }` per the universal sentinel template + put
+// genuine-bug diagnostics in the `errors` field instead of populating the
+// structured `genuineProductBugs[]`. bug-121 routing requires the structured
+// field → routing silently skipped → orchestrator re-dispatched the TESTER
+// → cap exhausted. Empirical case: gotribe-auth-signup feat-protected-home
+// 2026-05-21 — tester wrote "Genuine product bug: middleware.ts:23 uses
+// 'from' instead of 'next'" in errors 3 times, never populated the
+// structured field, feature failed.
+
+const testerTask: Task = {
+  id: "X-tester-tests",
+  agent: "tester",
+  depends_on: [],
+  skills: [],
+  status: "pending",
+  screens: [],
+};
+
+describe("invokeAgent — bug-140 tester emits TesterOutput", () => {
+  const TESTER_OUTPUT_GENUINE_BUG = {
+    success: false,
+    featureId: "feat-auth-x",
+    testsWritten: { edgeCase: 5, integration: 0, e2e: 1 },
+    testFilesWritten: ["apps/web/middleware.test.ts"],
+    testsRun: { total: 117, passed: 115, failed: 2 },
+    coverageTotal: 98.04,
+    coverageBuilderOnly: 95.0,
+    policyCheck: "fail",
+    genuineProductBugs: [
+      {
+        taskId: "middleware-redirect",
+        builderAgent: "web-frontend-builder",
+        testFile: "apps/web/middleware.test.ts",
+        testName: "redirects unauthenticated to signin with next=<pathname>",
+        failureMessage: "expected ?next=/home but got ?from=/home",
+        likelyCause:
+          "apps/web/middleware.ts:23 uses searchParams.set('from', pathname); spec requires 'next'",
+      },
+    ],
+    enrichmentSuggestion: [],
+    headSha: null,
+    warnings: [],
+    taskOutcomes: { "X-tester-tests": "failed" },
+    errors: {
+      "X-tester-tests":
+        "1 genuineProductBug flagged: middleware.ts uses 'from' instead of 'next'",
+    },
+  };
+
+  function setupTesterYaml(): void {
+    writeFileSync(
+      globalYaml,
+      `defaults:\n  build: claude-sonnet-4-6\nagents:\n  backend-builder: { tier: build, effort: medium, budgetUsd: 2 }\n  tester: { tier: build, effort: medium, budgetUsd: 2 }\n  reviewer: { tier: build, effort: medium, budgetUsd: 2 }\n`,
+    );
+  }
+
+  it("TesterOutput with inline taskOutcomes + genuineProductBugs parses + genuineProductBugs populated on result", async () => {
+    setupTesterYaml();
+    const budget = mkBudget();
+    const queryFn = makeFakeQuery(() => ({
+      subtype: "success",
+      structured_output: TESTER_OUTPUT_GENUINE_BUG,
+      total_cost_usd: 0.5,
+    }));
+    const invoke = createInvokeAgent({
+      projectRoot,
+      budget,
+      flags: [],
+      queryFn,
+      modelConfigOverride: {
+        globalPath: globalYaml,
+        projectPath: join(projectRoot, "no-project.yaml"),
+      },
+    });
+    const result = await invoke({
+      agent: "tester",
+      cwd: join(projectRoot, ".claude", "worktrees", "feat-auth-x"),
+      featureContext: featContext,
+      tasks: [testerTask],
+    });
+    // bug-140: genuineProductBugs[] should be populated on the result (TesterOutput
+    // parse succeeds via parseGenuineProductBugs path).
+    expect(result.genuineProductBugs).toBeDefined();
+    expect(result.genuineProductBugs).toHaveLength(1);
+    expect(result.genuineProductBugs?.[0]?.taskId).toBe("middleware-redirect");
+    expect(result.genuineProductBugs?.[0]?.builderAgent).toBe(
+      "web-frontend-builder",
+    );
+    // translateOutcomes uses inline taskOutcomes since they're present.
+    expect(result.taskStatus["X-tester-tests"]).toBe("failed");
+    expect(result.errors["X-tester-tests"]).toContain("genuineProductBug");
+  });
+
+  it("pure TesterOutput (no taskOutcomes) + genuineProductBugs.length>0 → translateOutcomes derives failed", async () => {
+    setupTesterYaml();
+    const budget = mkBudget();
+    const pureRich = {
+      ...TESTER_OUTPUT_GENUINE_BUG,
+      taskOutcomes: undefined,
+      errors: undefined,
+    };
+    const queryFn = makeFakeQuery(() => ({
+      subtype: "success",
+      structured_output: pureRich,
+      total_cost_usd: 0.3,
+    }));
+    const invoke = createInvokeAgent({
+      projectRoot,
+      budget,
+      flags: [],
+      queryFn,
+      modelConfigOverride: {
+        globalPath: globalYaml,
+        projectPath: join(projectRoot, "no-project.yaml"),
+      },
+    });
+    const result = await invoke({
+      agent: "tester",
+      cwd: join(projectRoot, ".claude", "worktrees", "feat-auth-x"),
+      featureContext: featContext,
+      tasks: [testerTask],
+    });
+    // Derived: success=false + genuineProductBugs[]>0 → failed.
+    expect(result.taskStatus["X-tester-tests"]).toBe("failed");
+    expect(result.errors["X-tester-tests"]).toContain("genuineProductBug");
+    expect(result.genuineProductBugs).toHaveLength(1);
+  });
+
+  it("pure TesterOutput with success=true + no bugs → translateOutcomes derives completed", async () => {
+    setupTesterYaml();
+    const budget = mkBudget();
+    const happyOutput = {
+      success: true,
+      featureId: "feat-auth-x",
+      testsWritten: { edgeCase: 5, integration: 2, e2e: 1 },
+      testFilesWritten: ["apps/api/src/x.test.ts"],
+      testsRun: { total: 117, passed: 117, failed: 0 },
+      coverageTotal: 98.04,
+      coverageBuilderOnly: 95.0,
+      policyCheck: "pass",
+      genuineProductBugs: [],
+      enrichmentSuggestion: [],
+      headSha: null,
+      warnings: [],
+    };
+    const queryFn = makeFakeQuery(() => ({
+      subtype: "success",
+      structured_output: happyOutput,
+      total_cost_usd: 0.3,
+    }));
+    const invoke = createInvokeAgent({
+      projectRoot,
+      budget,
+      flags: [],
+      queryFn,
+      modelConfigOverride: {
+        globalPath: globalYaml,
+        projectPath: join(projectRoot, "no-project.yaml"),
+      },
+    });
+    const result = await invoke({
+      agent: "tester",
+      cwd: join(projectRoot, ".claude", "worktrees", "feat-auth-x"),
+      featureContext: featContext,
+      tasks: [testerTask],
+    });
+    expect(result.taskStatus["X-tester-tests"]).toBe("completed");
+    expect(result.errors["X-tester-tests"]).toBeUndefined();
+  });
+
+  it("buildAgentPrompt for agent=tester includes TesterOutput example with genuineProductBugs in sentinels", async () => {
+    setupTesterYaml();
+    const budget = mkBudget();
+    const queryFn = makeFakeQuery(() => ({
+      subtype: "success",
+      structured_output: TESTER_OUTPUT_GENUINE_BUG,
+      total_cost_usd: 0.1,
+    }));
+    const invoke = createInvokeAgent({
+      projectRoot,
+      budget,
+      flags: [],
+      queryFn,
+      modelConfigOverride: {
+        globalPath: globalYaml,
+        projectPath: join(projectRoot, "no-project.yaml"),
+      },
+    });
+    await invoke({
+      agent: "tester",
+      cwd: join(projectRoot, ".claude", "worktrees", "feat-auth-x"),
+      featureContext: featContext,
+      tasks: [testerTask],
+    });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const calls = (queryFn as any).calls as Array<{ prompt: string }>;
+    expect(calls).toHaveLength(1);
+    const prompt = calls[0]!.prompt;
+    // Tester's sentineled example must show TesterOutput fields, not basic shape.
+    expect(prompt).toContain("genuineProductBugs");
+    expect(prompt).toContain("TesterOutput");
+    expect(prompt).toContain("policyCheck");
+    // Universal basic-shape example NOT used for tester dispatches.
+    expect(prompt).not.toContain('"scaffold-next-app": "completed"');
+  });
+
+  it("legacy basic-shape tester emission (back-compat) still parses via legacy fallback", async () => {
+    setupTesterYaml();
+    const budget = mkBudget();
+    const queryFn = makeFakeQuery(() => ({
+      subtype: "success",
+      structured_output: {
+        taskOutcomes: { "X-tester-tests": "failed" },
+        errors: {
+          "X-tester-tests": "Genuine product bug: middleware.ts:23 uses 'from'",
+        },
+      },
+      total_cost_usd: 0.2,
+    }));
+    const invoke = createInvokeAgent({
+      projectRoot,
+      budget,
+      flags: [],
+      queryFn,
+      modelConfigOverride: {
+        globalPath: globalYaml,
+        projectPath: join(projectRoot, "no-project.yaml"),
+      },
+    });
+    const result = await invoke({
+      agent: "tester",
+      cwd: join(projectRoot, ".claude", "worktrees", "feat-auth-x"),
+      featureContext: featContext,
+      tasks: [testerTask],
+    });
+    // Legacy fallback: translateOutcomes uses taskOutcomes.
+    expect(result.taskStatus["X-tester-tests"]).toBe("failed");
+    expect(result.errors["X-tester-tests"]).toContain("Genuine");
+    // Legacy basic-shape lacks genuineProductBugs[] → bug-121 routing dark
+    // (documented pre-bug-140 behavior the new prompt example steers away from).
+    expect(result.genuineProductBugs).toBeUndefined();
+  });
+});

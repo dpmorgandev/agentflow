@@ -2474,24 +2474,50 @@ function buildAgentPrompt(
   // REVIEWER instead of named builders. This bug shipped the ReviewerOutput
   // example for reviewer dispatches; ReviewerOutputSchema now accepts
   // optional taskOutcomes + errors so one JSON satisfies BOTH consumers.
-  const sentinelExample =
-    agent === "reviewer"
-      ? `{ "success": true, "featureId": "${args.featureContext.id}", ` +
-        `"dimensions": { "architecture": {"status":"pass"}, "security": {"status":"pass"}, ` +
-        `"compliance": {"status":"pass"}, "maintainability": {"status":"pass"}, ` +
-        `"a11y": {"status":"pass"}, "performance": {"status":"pass"}, ` +
-        `"brief-delivery": {"status":"pass"} }, "overallVerdict": "approved", ` +
-        `"issuesFound": [], "retryTargets": [], "toolsUsed": [], "headSha": null, ` +
-        `"warnings": [], "taskOutcomes": { "<your-review-task-id>": "completed" }, ` +
-        `"errors": {} }`
-      : `{ "taskOutcomes": { "scaffold-next-app": "completed" }, "errors": {} }`;
-
-  const sentinelContractDescription =
-    agent === "reviewer"
-      ? `return a final ReviewerOutput JSON (per @repo/orchestrator-contracts) — see reviewer.md §"Return JSON" for the full shape including dimensions, overallVerdict, retryTargets[], and the OPTIONAL taskOutcomes / errors fields (bug-139)`
-      : `return a final JSON message with shape: ` +
-        `{ "taskOutcomes": { "<task-id>": "completed" | "failed", ... }, ` +
-        `"errors": { "<task-id>": "<one-line summary; if failed, include WHY in <=200 chars>" } }`;
+  // bug-140 (2026-05-21) — sibling of bug-139 for the tester. Same root
+  // cause: the universal sentineled example showed basic-shape JSON, so the
+  // tester rationally put genuine-bug diagnostics in the `errors` field
+  // instead of the structured `genuineProductBugs[]` array. The bug-121
+  // routing path (feature-graph.ts:1495-1611) only fires when
+  // genuineProductBugs[] is populated, so the routing was silently dark.
+  // Empirical motivator: gotribe-auth-signup feat-protected-home 2026-05-21
+  // — tester literally wrote "Genuine product bug: middleware.ts:23 uses
+  // 'from' instead of 'next'" in errors 3 times, never populated the
+  // structured field, retry-cap exhausted, feature failed.
+  let sentinelExample: string;
+  let sentinelContractDescription: string;
+  if (agent === "reviewer") {
+    sentinelExample =
+      `{ "success": true, "featureId": "${args.featureContext.id}", ` +
+      `"dimensions": { "architecture": {"status":"pass"}, "security": {"status":"pass"}, ` +
+      `"compliance": {"status":"pass"}, "maintainability": {"status":"pass"}, ` +
+      `"a11y": {"status":"pass"}, "performance": {"status":"pass"}, ` +
+      `"brief-delivery": {"status":"pass"} }, "overallVerdict": "approved", ` +
+      `"issuesFound": [], "retryTargets": [], "toolsUsed": [], "headSha": null, ` +
+      `"warnings": [], "taskOutcomes": { "<your-review-task-id>": "completed" }, ` +
+      `"errors": {} }`;
+    sentinelContractDescription = `return a final ReviewerOutput JSON (per @repo/orchestrator-contracts) — see reviewer.md §"Return JSON" for the full shape including dimensions, overallVerdict, retryTargets[], and the OPTIONAL taskOutcomes / errors fields (bug-139)`;
+  } else if (agent === "tester") {
+    sentinelExample =
+      `{ "success": false, "featureId": "${args.featureContext.id}", ` +
+      `"testsWritten": { "edgeCase": 0, "integration": 0, "e2e": 0 }, ` +
+      `"testFilesWritten": [], "testsRun": { "total": 0, "passed": 0, "failed": 0 }, ` +
+      `"coverageTotal": 0, "coverageBuilderOnly": 0, "policyCheck": "fail", ` +
+      `"genuineProductBugs": [{ "taskId": "<originating-builder-task-id>", ` +
+      `"builderAgent": "backend-builder", "testFile": "apps/api/src/x.test.ts", ` +
+      `"testName": "X validates Y", "failureMessage": "expected Y but got Z", ` +
+      `"likelyCause": "X uses 'from' but spec requires 'next'" }], ` +
+      `"enrichmentSuggestion": [], "headSha": null, "warnings": [], ` +
+      `"taskOutcomes": { "<your-tester-task-id>": "failed" }, ` +
+      `"errors": { "<your-tester-task-id>": "<one-line summary mirroring genuineProductBugs[0]>" } }`;
+    sentinelContractDescription = `return a final TesterOutput JSON (per @repo/orchestrator-contracts) — see tester.md §"Return JSON" for the full shape. When you flag a real product bug, populate the structured genuineProductBugs[] array (NOT just the errors field) — the bug-121 routing in feature-graph.ts requires the structured field to route the bug back to the originating builder. Pre-bug-140 the routing was silently dark because testers put bug narrative in errors[] instead. The OPTIONAL taskOutcomes / errors fields satisfy translateOutcomes' per-task accounting alongside the rich shape`;
+  } else {
+    sentinelExample = `{ "taskOutcomes": { "scaffold-next-app": "completed" }, "errors": {} }`;
+    sentinelContractDescription =
+      `return a final JSON message with shape: ` +
+      `{ "taskOutcomes": { "<task-id>": "completed" | "failed", ... }, ` +
+      `"errors": { "<task-id>": "<one-line summary; if failed, include WHY in <=200 chars>" } }`;
+  }
 
   prompt +=
     `\nYour working directory is the feature worktree. Execute your skill ` +
@@ -2879,6 +2905,12 @@ function translateOutcomes(
     taskOutcomes?: unknown;
     errors?: unknown;
     overallVerdict?: unknown;
+    // bug-140: TesterOutput rich-shape detector — when taskOutcomes is
+    // absent, fall back to (a) genuineProductBugs[].length > 0 → all
+    // tasks failed, OR (b) policyCheck/success → derive completed/failed.
+    genuineProductBugs?: unknown;
+    policyCheck?: unknown;
+    success?: unknown;
   };
   const rawOutcomes =
     obj.taskOutcomes && typeof obj.taskOutcomes === "object"
@@ -2917,6 +2949,41 @@ function translateOutcomes(
           typeof errVal === "string"
             ? errVal
             : `reviewer overallVerdict=${obj.overallVerdict} (bug-139 derived; see reviewerOutput.issuesFound for detail)`;
+      }
+    }
+    return { taskStatus, errors };
+  }
+
+  // bug-140 (2026-05-21) — TesterOutput-shape detection. Mirror of bug-139.
+  // When the tester emits a pure rich-shape TesterOutput WITHOUT inline
+  // taskOutcomes, derive per-task status from `success` and
+  // `genuineProductBugs[].length` so the orchestrator's bug-121 routing
+  // (feature-graph.ts:1495+) sees the proper failed-status that gates the
+  // routing branch. Heuristic:
+  //   success === false OR genuineProductBugs.length > 0 → all tasks failed
+  //   success === true AND no bugs                       → all tasks completed
+  const genuineBugsArr = Array.isArray(obj.genuineProductBugs)
+    ? obj.genuineProductBugs
+    : null;
+  const hasTesterRichShape =
+    !rawOutcomes &&
+    (typeof obj.success === "boolean" ||
+      genuineBugsArr !== null ||
+      typeof obj.policyCheck === "string");
+  if (hasTesterRichShape) {
+    const hasGenuineBugs = (genuineBugsArr?.length ?? 0) > 0;
+    const derivedStatus: "completed" | "failed" =
+      obj.success === false || hasGenuineBugs ? "failed" : "completed";
+    for (const t of tasks) {
+      taskStatus[t.id] = derivedStatus;
+      if (derivedStatus === "failed") {
+        const errVal = rawErrors?.[t.id];
+        errors[t.id] =
+          typeof errVal === "string"
+            ? errVal
+            : hasGenuineBugs
+              ? `tester flagged ${genuineBugsArr!.length} genuineProductBug(s) (bug-140 derived; see structured field for detail)`
+              : `tester success=false (bug-140 derived; see policyCheck for detail)`;
       }
     }
     return { taskStatus, errors };
