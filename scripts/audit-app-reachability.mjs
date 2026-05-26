@@ -594,6 +594,40 @@ for (const pageFile of allPageFiles) {
   // Also check the parent route — `/board/[id]` is reachable if anyone
   // refs `/board/`
   const parentRe = ROUTE_REF_RE(route.replace(/\/\[[^\]]+\]$/, ""));
+  // bug-155 (2026-05-26) — middle-segment dynamic routes (e.g.
+  // `/tribes/[slug]/members`, `/board/[id]/lane/[laneId]/edit`) can't be
+  // matched by the literal-string routeRe (which contains literal `[slug]`)
+  // NOR the staticPrefixRe below (which only strips TRAILING `[*]`
+  // segments). Production nav-surface code typically uses template
+  // literals: `<Link href={\`/tribes/\${slug}/members\`}>`. Build a
+  // pattern that converts each `[*]` segment to a permissive placeholder
+  // matching either `${...}` template substitution OR a literal
+  // non-slash/non-quote path segment.
+  //
+  // Empirical motivator: gotribe-tribe-membership 2026-05-26 — 4
+  // false-positive reachability-orphan bugs filed despite working nav
+  // (commits ee8663a / 95769c6 / a47cadc shipped the Links earlier).
+  // bug-fixer dispatched + couldn't fix what wasn't broken; bug-093
+  // rejected its commits + convergence detector escalated.
+  const middleDynamicRe = (() => {
+    if (!route.includes("[")) return null;
+    const hasMiddleDynamic = route.match(/\/\[[^\]]+\]\/[^[/]/);
+    if (!hasMiddleDynamic) return null;
+    const segments = route.split("/").map((seg) => {
+      if (seg.length === 0) return "";
+      if (seg.startsWith("[") && seg.endsWith("]")) {
+        // Dynamic segment — accept either a ${...} template substitution
+        // or a literal path segment value (no slashes / quotes).
+        return `(?:\\$\\{[^}]+\\}|[^/"'\`]+)`;
+      }
+      return seg.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    });
+    const pattern = segments.join("/");
+    // Anchor the match against a quote/backtick prefix so we only match
+    // references in source-code string positions (not random comments).
+    // Trailing boundary: another quote/backtick, /, ?, or ${ (next segment).
+    return new RegExp(`["'\`]${pattern}(?:[/"'\`]|\\?|\\$\\{)`);
+  })();
   // bug-028: production code typically navigates dynamic routes via
   // template literals — `router.push(\`/report/${owner}/${repo}\`)`.
   // The literal regex `/report/[owner]/[repo]` never matches that,
@@ -629,6 +663,12 @@ for (const pageFile of allPageFiles) {
       break;
     }
     if (staticPrefixRe && staticPrefixRe.test(ftext)) {
+      referenced = true;
+      break;
+    }
+    // bug-155 — match template-literal references with ${slug} substitutions
+    // for middle-segment dynamic routes.
+    if (middleDynamicRe && middleDynamicRe.test(ftext)) {
       referenced = true;
       break;
     }
