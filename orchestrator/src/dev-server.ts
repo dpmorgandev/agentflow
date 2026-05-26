@@ -218,9 +218,80 @@ export function spawnDevServer(
  *     with src/ layout projects without requiring `pip install -e`
  */
 /**
+ * bug-154 (2026-05-26): parse a `.env`-style file into a key/value map.
+ * Minimal implementation — supports `KEY=value` lines, ignores blanks +
+ * `#` comments, strips surrounding double-quotes / single-quotes from
+ * values. Multi-line values + escape sequences are out-of-scope (the
+ * factory's `.env` files don't use them).
+ *
+ * Returns `{}` on missing file (caller falls through to its default).
+ */
+export function parseDotenvFile(absPath: string): Record<string, string> {
+  if (!existsSync(absPath)) return {};
+  const result: Record<string, string> = {};
+  const text = readFileSync(absPath, "utf8");
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const eq = line.indexOf("=");
+    if (eq < 1) continue;
+    const key = line.slice(0, eq).trim();
+    let value = line.slice(eq + 1).trim();
+    // Strip surrounding matching quotes.
+    if (
+      (value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'"))
+    ) {
+      value = value.slice(1, -1);
+    }
+    // Drop trailing inline comment after unquoted value.
+    if (!value.startsWith('"') && !value.startsWith("'")) {
+      const hashIdx = value.indexOf(" #");
+      if (hashIdx >= 0) value = value.slice(0, hashIdx).trim();
+    }
+    if (key) result[key] = value;
+  }
+  return result;
+}
+
+/**
+ * bug-154 (2026-05-26): load the project's .env files in canonical
+ * precedence order. Returns an object suitable for env-spreading into a
+ * spawn.
+ *
+ * Precedence (later wins → these are spread before process.env):
+ *   1. `<projectDir>/.env`            (workspace-root defaults)
+ *   2. `<projectDir>/apps/api/.env`   (api-specific overrides)
+ *   3. `<projectDir>/apps/api/.env.local` (operator-local overrides; gitignored)
+ *
+ * Empirical motivator: gotribe-tribe-membership 2026-05-26 — the
+ * orchestrator's `spawnBackendDevServer` invoked `pnpm --filter @repo/api dev`
+ * without loading any .env file. The api's `server.ts` checks
+ * `process.env.DATABASE_URL` directly + exits 1 when unset. The verifier
+ * then reported `dev-server-not-responding` after 180s timeout despite
+ * the project being correctly configured (the .env files existed). Pre-fix
+ * recovery required manually running `node scripts/dev.mjs` first (which
+ * DOES load .env) so the verifier could detect + reuse the live server
+ * (bug-071 path).
+ */
+export function loadProjectDotenv(projectDir: string): Record<string, string> {
+  const merged: Record<string, string> = {};
+  for (const relPath of [".env", "apps/api/.env", "apps/api/.env.local"]) {
+    const parsed = parseDotenvFile(join(projectDir, relPath));
+    Object.assign(merged, parsed);
+  }
+  return merged;
+}
+
+/**
  * bug-104 (2026-05-13): build the env object for the spawned backend
  * dev-server. Extracted as a pure helper so tests can verify the env-spread
  * order without actually spawning a child process.
+ *
+ * bug-154 (2026-05-26): extended to accept `projectDir` so the .env files
+ * (project-root + apps/api) are loaded automatically. Pre-bug-154 callers
+ * had to ensure DATABASE_URL etc. were already in process.env, which
+ * required external orchestration (e.g. running scripts/dev.mjs first).
  *
  * Order matters. Pre-bug-104 the order was
  * `{ ENABLE_TEST_SEED: "1", ...defaults, ...process.env, PORT }`. When the
@@ -235,14 +306,24 @@ export function spawnDevServer(
  * always win. Operator overrides for OTHER env vars (DATABASE_PATH,
  * LOG_LEVEL) still take precedence — only the load-bearing-for-verifier
  * keys are pinned.
+ *
+ * Final precedence (lowest → highest):
+ *   1. hardcoded test defaults (DATABASE_PATH, LOG_LEVEL) — fallbacks
+ *      for projects that don't ship .env files
+ *   2. loaded .env files (bug-154 — project-root + apps/api .env / .env.local)
+ *   3. parentEnv (operator shell overrides + ambient PATH etc.)
+ *   4. pinned-by-verifier keys (ENABLE_TEST_SEED, PORT)
  */
 export function buildBackendSpawnEnv(
   parentEnv: NodeJS.ProcessEnv,
   port: number,
+  projectDir?: string,
 ): NodeJS.ProcessEnv {
+  const dotenv = projectDir ? loadProjectDotenv(projectDir) : {};
   return {
     DATABASE_PATH: "./data/finance-track-test.db",
     LOG_LEVEL: "warn",
+    ...dotenv,
     ...parentEnv,
     ENABLE_TEST_SEED: "1",
     PORT: String(port),
@@ -275,7 +356,12 @@ export function spawnBackendDevServer(
   // verify needs the same conventions.
   // Operator can still override via process.env.* (spread last in the runner
   // would precede; spread first here lets caller-overrides win).
-  const backendEnv = buildBackendSpawnEnv(process.env, port);
+  // bug-154 (2026-05-26): pass projectDir so buildBackendSpawnEnv loads
+  // .env files (project-root + apps/api). Without this, backends with
+  // strict env validation (e.g. node-fastify checking DATABASE_URL at
+  // module-init) crash before binding /health when the operator hasn't
+  // pre-loaded the .env via scripts/dev.mjs.
+  const backendEnv = buildBackendSpawnEnv(process.env, port, projectDir);
   const child = spawn(spec.cmd, spec.args, {
     cwd: spec.cwdRelativeToProject
       ? join(projectDir, spec.cwdRelativeToProject)

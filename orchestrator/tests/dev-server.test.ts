@@ -5,6 +5,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { ChildProcess } from "node:child_process";
 import {
   buildBackendSpawnEnv,
+  loadProjectDotenv,
+  parseDotenvFile,
   resolveBackendPort,
   resolveBackendSpawnSpec,
   waitForDevServer,
@@ -520,5 +522,145 @@ describe("buildBackendSpawnEnv (bug-104)", () => {
     const env = buildBackendSpawnEnv({}, 3001);
     expect(env.DATABASE_PATH).toBe("./data/finance-track-test.db");
     expect(env.LOG_LEVEL).toBe("warn");
+  });
+});
+
+// ─── bug-154: dev-server pre-boot loads .env files ────────────────────────
+
+describe("parseDotenvFile (bug-154)", () => {
+  let tmpDir: string;
+  beforeEach(() => {
+    tmpDir = mkdtempSync(join(tmpdir(), "parseDotenv-"));
+  });
+  afterEach(() => rmSync(tmpDir, { recursive: true, force: true }));
+
+  it("returns {} when file is missing", () => {
+    expect(parseDotenvFile(join(tmpDir, "nope.env"))).toEqual({});
+  });
+
+  it("parses basic KEY=value lines", () => {
+    const f = join(tmpDir, ".env");
+    writeFileSync(f, "FOO=bar\nBAZ=qux\n");
+    expect(parseDotenvFile(f)).toEqual({ FOO: "bar", BAZ: "qux" });
+  });
+
+  it("strips matching double-quotes from values", () => {
+    const f = join(tmpDir, ".env");
+    writeFileSync(f, 'DATABASE_URL="postgresql://localhost:5432/db"\n');
+    expect(parseDotenvFile(f).DATABASE_URL).toBe(
+      "postgresql://localhost:5432/db",
+    );
+  });
+
+  it("ignores blank lines + # comments", () => {
+    const f = join(tmpDir, ".env");
+    writeFileSync(f, "# comment\n\nKEY=value\n# another\n");
+    expect(parseDotenvFile(f)).toEqual({ KEY: "value" });
+  });
+
+  it("strips trailing inline ' #' comment on unquoted values", () => {
+    const f = join(tmpDir, ".env");
+    writeFileSync(f, "PORT=3001 # api default\n");
+    expect(parseDotenvFile(f).PORT).toBe("3001");
+  });
+});
+
+describe("loadProjectDotenv precedence (bug-154)", () => {
+  let projectDir: string;
+  beforeEach(() => {
+    projectDir = mkdtempSync(join(tmpdir(), "loadDotenv-"));
+    mkdirSync(join(projectDir, "apps/api"), { recursive: true });
+  });
+  afterEach(() => rmSync(projectDir, { recursive: true, force: true }));
+
+  it("returns {} when no .env files exist", () => {
+    expect(loadProjectDotenv(projectDir)).toEqual({});
+  });
+
+  it("loads project-root .env when alone", () => {
+    writeFileSync(join(projectDir, ".env"), "FROM_ROOT=true\n");
+    expect(loadProjectDotenv(projectDir)).toEqual({ FROM_ROOT: "true" });
+  });
+
+  it("apps/api/.env overrides root .env (later in chain wins)", () => {
+    writeFileSync(join(projectDir, ".env"), "DATABASE_URL=root-url\n");
+    writeFileSync(join(projectDir, "apps/api/.env"), "DATABASE_URL=api-url\n");
+    expect(loadProjectDotenv(projectDir).DATABASE_URL).toBe("api-url");
+  });
+
+  it("apps/api/.env.local overrides apps/api/.env (operator-local highest)", () => {
+    writeFileSync(join(projectDir, "apps/api/.env"), "DATABASE_URL=api-url\n");
+    writeFileSync(
+      join(projectDir, "apps/api/.env.local"),
+      "DATABASE_URL=local-url\n",
+    );
+    expect(loadProjectDotenv(projectDir).DATABASE_URL).toBe("local-url");
+  });
+
+  it("merges keys across all three files", () => {
+    writeFileSync(join(projectDir, ".env"), "ROOT_ONLY=a\nSHARED=fromRoot\n");
+    writeFileSync(
+      join(projectDir, "apps/api/.env"),
+      "API_ONLY=b\nSHARED=fromApi\n",
+    );
+    writeFileSync(join(projectDir, "apps/api/.env.local"), "LOCAL_ONLY=c\n");
+    expect(loadProjectDotenv(projectDir)).toEqual({
+      ROOT_ONLY: "a",
+      SHARED: "fromApi",
+      API_ONLY: "b",
+      LOCAL_ONLY: "c",
+    });
+  });
+});
+
+describe("buildBackendSpawnEnv loads .env when projectDir passed (bug-154)", () => {
+  let projectDir: string;
+  beforeEach(() => {
+    projectDir = mkdtempSync(join(tmpdir(), "buildBackendEnv-bug154-"));
+    mkdirSync(join(projectDir, "apps/api"), { recursive: true });
+  });
+  afterEach(() => rmSync(projectDir, { recursive: true, force: true }));
+
+  it("loads DATABASE_URL from apps/api/.env when projectDir provided", () => {
+    writeFileSync(
+      join(projectDir, "apps/api/.env"),
+      "DATABASE_URL=postgresql://postgres:postgres@localhost:5432/testdb\n",
+    );
+    const env = buildBackendSpawnEnv({}, 3001, projectDir);
+    expect(env.DATABASE_URL).toBe(
+      "postgresql://postgres:postgres@localhost:5432/testdb",
+    );
+  });
+
+  it("parentEnv still wins over loaded .env (operator shell override)", () => {
+    writeFileSync(
+      join(projectDir, "apps/api/.env"),
+      "DATABASE_URL=from-env-file\n",
+    );
+    const env = buildBackendSpawnEnv(
+      { DATABASE_URL: "from-shell" },
+      3001,
+      projectDir,
+    );
+    expect(env.DATABASE_URL).toBe("from-shell");
+  });
+
+  it("pinned keys (ENABLE_TEST_SEED, PORT) still win over .env", () => {
+    writeFileSync(
+      join(projectDir, "apps/api/.env"),
+      "ENABLE_TEST_SEED=0\nPORT=9999\n",
+    );
+    const env = buildBackendSpawnEnv({}, 3001, projectDir);
+    expect(env.ENABLE_TEST_SEED).toBe("1");
+    expect(env.PORT).toBe("3001");
+  });
+
+  it("back-compat: undefined projectDir falls through to legacy behavior (no .env loading)", () => {
+    // Verify the 2-arg call still works for pre-bug-154 test fixtures.
+    const env = buildBackendSpawnEnv({ FOO: "bar" }, 3001);
+    expect(env.FOO).toBe("bar");
+    expect(env.PORT).toBe("3001");
+    // No DATABASE_URL because no .env was loaded.
+    expect(env.DATABASE_URL).toBeUndefined();
   });
 });
