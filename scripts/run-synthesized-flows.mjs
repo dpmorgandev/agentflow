@@ -228,12 +228,42 @@ export async function runSynthesizedFlows({
     );
   }
 
+  // ── Step 3.5 (bug-152): detect available Playwright project ───────────────
+  // Pre-flight `playwright test --list --reporter=json` to discover what
+  // project names this project's playwright.config.ts actually defines.
+  // Prefer the requested `browser` (default "chromium"); fall back to the
+  // first project; else null → caller omits --project entirely.
+  let resolvedProject = browser;
+  try {
+    const detect = detectAvailableProject(spawnSyncFn, projectDir, browser);
+    if (detect.project === null) {
+      warnings.push(
+        `playwright project detection: --list returned no projects; omitting --project flag (Playwright will default to first config project) — bug-152`,
+      );
+      resolvedProject = "";
+    } else if (detect.project !== browser) {
+      warnings.push(
+        `playwright project detection: requested "${browser}" not in available projects [${detect.allProjects.join(", ")}]; falling back to first available project "${detect.project}". If synthesized specs don't run under this project, the project's testMatch likely doesn't cover apps/web/e2e/synthesized/** — see bug-152 Part B (stack-skill catch-all rule).`,
+      );
+      resolvedProject = detect.project;
+    }
+  } catch (err) {
+    warnings.push(
+      `playwright project detection failed: ${err.message}; falling through with --project=${browser}`,
+    );
+  }
+
   // ── Step 4: run playwright + capture JSON reporter ────────────────────────
   let reporterStdout = "";
   let reporterStderr = "";
   let reporterExit = 0;
   try {
-    const result = await runPlaywright(spawnFn, projectDir, browser, specFiles);
+    const result = await runPlaywright(
+      spawnFn,
+      projectDir,
+      resolvedProject,
+      specFiles,
+    );
     reporterStdout = result.stdout;
     reporterStderr = result.stderr;
     reporterExit = result.exitCode;
@@ -493,9 +523,77 @@ function sleep(ms) {
 }
 
 /**
+ * bug-152 (2026-05-26) — pre-flight detect available Playwright projects.
+ *
+ * Spawn `pnpm -C apps/web exec playwright test --list --reporter=json` (NO
+ * --project flag — emits config metadata for all projects). Parse the
+ * resulting JSON's `config.projects[].name` array. Return:
+ *   - the `preferred` project name when present in the list
+ *   - else the FIRST project name (graceful fallback)
+ *   - else `null` (no detectable project → caller omits --project flag)
+ *
+ * Empirical motivator: gotribe-tribe-membership 2026-05-26 — playwright.config.ts
+ * was customized with persona projects "maya" + "dani" (no "chromium"). Pre-fix
+ * the hardcoded `--project=chromium` produced `Project(s) "chromium" not found`
+ * stderr + 0 tests → Tier 2 cascade-failed as `playwright-runner-failed-to-start`
+ * with a misleading remediation hint.
+ *
+ * Sync I/O via spawnSync — cheap (~500ms-1s) vs the LLM dispatch cost +
+ * vs the 1-3min Playwright run itself.
+ */
+export function detectAvailableProject(spawnSyncFn, projectDir, preferred) {
+  const isWin = process.platform === "win32";
+  const cmd = isWin ? "pnpm.cmd" : "pnpm";
+  const res = spawnSyncFn(
+    cmd,
+    [
+      "-C",
+      "apps/web",
+      "exec",
+      "playwright",
+      "test",
+      "--list",
+      "--reporter=json",
+    ],
+    {
+      cwd: projectDir,
+      encoding: "utf8",
+      shell: isWin,
+      windowsHide: true,
+      // Strip CI to match runPlaywright's env (bug-052)
+      env: { ...process.env, FORCE_COLOR: "0", CI: undefined },
+    },
+  );
+  // Playwright emits project metadata in stdout even on non-zero exits.
+  let parsed = null;
+  try {
+    if (res.stdout && res.stdout.trim().startsWith("{")) {
+      parsed = JSON.parse(res.stdout);
+    }
+  } catch {
+    // Fall through to null-detection — caller will omit --project flag.
+  }
+  const projects = parsed?.config?.projects ?? [];
+  const names = projects
+    .map((p) => (typeof p.name === "string" ? p.name : null))
+    .filter((n) => n !== null && n !== "");
+  if (names.length === 0) return { project: null, allProjects: [] };
+  if (names.includes(preferred)) {
+    return { project: preferred, allProjects: names };
+  }
+  return { project: names[0], allProjects: names };
+}
+
+/**
  * Run `pnpm -C apps/web exec playwright test e2e/synthesized/ --reporter=json
- * --project=<browser>`. Captures the entire stdout (JSON reporter dumps a
- * single object at end). Returns { stdout, stderr, exitCode }.
+ * [--project=<resolvedProject>]`. Captures the entire stdout (JSON reporter
+ * dumps a single object at end). Returns { stdout, stderr, exitCode }.
+ *
+ * bug-152: when `project` is null (detectAvailableProject couldn't resolve),
+ * the --project flag is omitted entirely. Playwright then runs the first
+ * project from playwright.config.ts by default (which may still filter the
+ * synth specs out via testMatch — that's bug-152 Part B / Part C territory,
+ * not solvable here).
  */
 function runPlaywright(spawnFn, projectDir, browser, specFiles) {
   return new Promise((resolveP) => {
@@ -512,26 +610,27 @@ function runPlaywright(spawnFn, projectDir, browser, specFiles) {
     // retry layer).
     const childEnv = { ...process.env, FORCE_COLOR: "0" };
     delete childEnv.CI;
-    const child = spawnFn(
-      cmd,
-      [
-        "-C",
-        "apps/web",
-        "exec",
-        "playwright",
-        "test",
-        "e2e/synthesized/",
-        "--reporter=json",
-        `--project=${browser}`,
-      ],
-      {
-        cwd: projectDir,
-        stdio: ["ignore", "pipe", "pipe"],
-        windowsHide: true,
-        shell: isWin,
-        env: childEnv,
-      },
-    );
+    const args = [
+      "-C",
+      "apps/web",
+      "exec",
+      "playwright",
+      "test",
+      "e2e/synthesized/",
+      "--reporter=json",
+    ];
+    // bug-152 — when `browser` is non-empty (post-detection resolved name OR
+    // the legacy default "chromium" for back-compat), pass --project=<name>.
+    // When `browser` is "" or null/undefined, OMIT the flag — Playwright
+    // defaults to running the first project from playwright.config.ts.
+    if (browser) args.push(`--project=${browser}`);
+    const child = spawnFn(cmd, args, {
+      cwd: projectDir,
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+      shell: isWin,
+      env: childEnv,
+    });
     let stdout = "";
     let stderr = "";
     if (child.stdout) child.stdout.on("data", (d) => (stdout += d.toString()));

@@ -669,6 +669,43 @@ For Strategy A projects, replace `webServer.command` with `"pnpm exec next dev"`
 
 **Self-verify before reporting task complete:** after writing playwright.config.ts, read it back + grep for `webServer:` substring. If absent (or partially typed), edit to add the block per the decision table. Bug-041 root cause was builder omitting the block silently; this self-verify closes the gap.
 
+##### Multi-fixture / multi-persona projects — preserve a catch-all (bug-152)
+
+When a project's E2E tier needs **persona-specific fixtures** (e.g. two-user storageState patterns where flow-1+3+4+5+6 run as "maya" and flow-2 runs as "dani"), the tester customizes `projects: [...]` with persona-named entries + `testMatch` filters that scope each persona to its own flows. Empirical example: `gotribe-tribe-membership` ships:
+
+```ts
+projects: [
+  { name: "maya", use: { ..., storageState: "./playwright/.auth/maya.json" }, testMatch: /flow-[13456]-.*\.spec\.ts/ },
+  { name: "dani", use: { ..., storageState: "./playwright/.auth/dani.json" }, testMatch: /flow-2-.*\.spec\.ts/ },
+],
+```
+
+**The customization is correct for hand-written persona flows, but it DROPS the catch-all `chromium` project that the orchestrator's `scripts/run-synthesized-flows.mjs` runner needs.** Post-Mode-B verifier Tier 2 synthesizes flow specs at `apps/web/e2e/synthesized/flow-{1..N}.spec.ts` — these don't carry persona context + don't match either persona's `testMatch` regex (e.g. `flow-1.spec.ts` lacks the trailing hyphen). Result: synth specs are filtered out → 0 tests run → Tier 2 cascade-fails as `playwright-runner-failed-to-start` (per bug-152's empirical case).
+
+**MUST preserve a catch-all `chromium` (or similar) project alongside the persona projects:**
+
+```ts
+projects: [
+  // Persona-specific projects (hand-written E2E flows with auth state)
+  { name: "maya", use: { ..., storageState: ... }, testMatch: /flow-[13456]-.*\.spec\.ts/ },
+  { name: "dani", use: { ..., storageState: ... }, testMatch: /flow-2-.*\.spec\.ts/ },
+
+  // bug-152 — catch-all for verifier-synthesized flows. Without this,
+  // run-synthesized-flows.mjs can't discover the synth specs (their
+  // names don't match the persona testMatch regexes). Name "chromium"
+  // preserved for the factory runner's preferred-name probe.
+  {
+    name: "chromium",
+    use: { ...devices["Desktop Chrome"] },
+    testMatch: /synthesized\/flow-\d+\.spec\.ts$/,
+  },
+],
+```
+
+The runner (post-bug-152) detects available project names + falls back to the first project when `chromium` is absent — but for projects with restrictive `testMatch` patterns, that fallback still won't surface the synth specs. **Preserving the explicit catch-all is the load-bearing fix.**
+
+**Self-verify when customizing projects[]:** after authoring multi-fixture config, grep for `testMatch.*synthesized\\/flow` in `playwright.config.ts`. Absent → add the catch-all per the template above. Tester should treat this as a co-requirement of any multi-fixture project customization.
+
 **Install command** (run from project root): `pnpm -C apps/web add -D @playwright/test && pnpm -C apps/web exec playwright install chromium`. The `playwright install` step downloads the browser binary (~150MB); skip it if CI provisions a pre-cached browser image. **Per feat-056 Gap A (2026-05-06)** the orchestrator's `scripts/run-synthesized-flows.mjs` pre-flight failures (Playwright runtime missing, browser binary missing, dev-server not responding) NO LONGER soft-gate as warnings — they file as `runtime-error` / `dev-server-compile` tool-failure bugs to `docs/bugs.yaml` + flip `verify.ok=false`. The bug-fix loop dispatches the appropriate retry-target. So the install command above is a **one-time-per-machine operator step** (Playwright caches binaries at `~/.cache/ms-playwright/`); the project still ships specs that the post-build verifier WILL exercise.
 
 ## 4. Commands

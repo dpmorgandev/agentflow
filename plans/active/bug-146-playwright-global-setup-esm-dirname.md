@@ -59,6 +59,27 @@ The "tooling-pre-flight" classification puts this in feat-073's Round 2 (`bugSou
 
 **Actual behavior:** every Strategy C project that uses this template cascade-fails at Tier 2 from the very first verify run. The factory has shipped this template across at least one project (gotribe-event-calendar) that has reached the verifier stage. Other tier-1 Strategy C projects (gotribe-auth-signup, gotribe-member-profile, gotribe-tribe-directory) may have the same latent bug — confirm via grep.
 
+## Precondition for the patch (2026-05-26 empirical learning)
+
+**This patch is only valid when `apps/web/package.json` declares `"type": "module"`.** The factory's react-next stack-skill scaffold ships with this declaration — every project authored from a green-field scaffold has it. BUT during Mode B's tester step, some testers may author custom playwright configs (e.g. the multi-fixture two-persona pattern in `gotribe-tribe-membership`) without realizing the apps/web ESM declaration is load-bearing for downstream tooling.
+
+**Empirical case:** `gotribe-tribe-membership` 2026-05-26 — `apps/web/package.json` does NOT declare `"type": "module"`, so the apps/web tree runs in CJS context. `__dirname` is natively available; the bug-146 ESM shim is unnecessary AND ACTIVELY HARMFUL — the shim's `import.meta.url` reference forces ESM-context evaluation on a CJS file, producing:
+
+```
+ReferenceError: exports is not defined in ES module scope
+    at apps/web/playwright/global-setup.ts:3:23
+```
+
+When applying the patch — manually OR via the cross-project re-stamp script — VERIFY the precondition first:
+
+```bash
+grep -E '"type":\s*"module"' apps/web/package.json
+```
+
+If the grep returns no match, SKIP the patch on this project (the original `__dirname` reference works natively in CJS context).
+
+Cross-stack consideration: the canonical react-next scaffold should ALWAYS ship `"type": "module"`. A separate hardening bug should check + restore the declaration if a project drops it; that's a related-but-distinct class (bug-153 candidate; defer until empirical evidence repeats).
+
 ## Reproduction Steps
 
 1. From any Strategy C project root (e.g. `projects/gotribe-event-calendar/`):

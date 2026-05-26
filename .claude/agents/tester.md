@@ -197,6 +197,23 @@ Then write `apps/web/playwright.config.ts` per the stack skill's §3a template (
 
 **Failure mode if you skip this:** the `apps/web/e2e/*.spec.ts` files you author will be parseable TypeScript but unrunnable Playwright; downstream verification reports zero failures (because zero specs ran), the integration gap your spec was meant to catch ships to production. Your `policyCheck: "pass"` is a lie. Don't lie.
 
+**Multi-fixture project customization — bug-152 catch-all rule.** When the brief calls for **persona-specific fixtures** (e.g. two-user storageState patterns: "maya creates X, dani approves X"), you'll customize `projects: [...]` with persona-named entries + `testMatch` regexes that scope each persona to its own flows. **MUST preserve a catch-all `chromium` project alongside the persona projects** — the post-Mode-B verifier's `run-synthesized-flows.mjs` runner synthesizes flow specs at `apps/web/e2e/synthesized/flow-{1..N}.spec.ts` that don't carry persona context + won't match persona `testMatch` patterns. Without a catch-all, the synth specs fail to discover → Tier 2 of `/build-to-spec-verify` cascade-fails as `playwright-runner-failed-to-start`. See the react-next stack skill's §3a.1 multi-fixture template for the exact shape:
+
+```ts
+projects: [
+  { name: "maya", ..., testMatch: /flow-[13456]-.*\.spec\.ts/ },
+  { name: "dani", ..., testMatch: /flow-2-.*\.spec\.ts/ },
+  // bug-152 catch-all — MANDATORY when customizing projects[] for persona fixtures
+  {
+    name: "chromium",
+    use: { ...devices["Desktop Chrome"] },
+    testMatch: /synthesized\/flow-\d+\.spec\.ts$/,
+  },
+],
+```
+
+Self-verify: after authoring multi-fixture config, grep `testMatch.*synthesized\\/flow` in `playwright.config.ts`. Absent → add the catch-all. Empirical motivator: gotribe-tribe-membership 2026-05-26 — tester shipped a clean two-fixture maya/dani config without the catch-all → post-Mode-B verifier Round-1 reported `Project(s) "chromium" not found. Available projects: "maya", "dani"`.
+
 ## Worktree CWD + lockfile append
 
 Your CWD is `.claude/worktrees/{feature.worktree}/`. Commit each test file individually with `test:` conventional-commit subject. After all tasks complete (success OR failure), append ONE entry to `.feature-context.json.agent_history[]`:

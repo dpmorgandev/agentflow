@@ -15,6 +15,12 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 let runSynthesizedFlows: (args: any) => Promise<any>;
+// bug-152 — also lazy-import the detectAvailableProject helper for unit tests.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+let detectAvailableProject: (...args: any[]) => {
+  project: string | null;
+  allProjects: string[];
+};
 
 // Lazy-load the .mjs once before the suite runs.
 beforeEach(async () => {
@@ -23,6 +29,7 @@ beforeEach(async () => {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const mod = (await import(specifier)) as any;
     runSynthesizedFlows = mod.runSynthesizedFlows;
+    detectAvailableProject = mod.detectAvailableProject;
   }
 });
 
@@ -1389,5 +1396,76 @@ describe("runSynthesizedFlows — bug-079 runtime-error elevation on passing tes
       .sort();
     expect(messages[0]).toContain("Apple");
     expect(messages[1]).toContain("Banana");
+  });
+});
+
+// ─── bug-152: Playwright project detection ─────────────────────────────────
+
+describe("detectAvailableProject (bug-152 Part A)", () => {
+  function makeSpawnStub(stdout: string, status = 0) {
+    return () => ({ stdout, stderr: "", status, signal: null, pid: 0 });
+  }
+
+  it("returns the preferred project when present in --list output", () => {
+    const stub = makeSpawnStub(
+      JSON.stringify({
+        config: {
+          projects: [{ name: "chromium" }, { name: "firefox" }],
+        },
+        suites: [],
+      }),
+    );
+    const result = detectAvailableProject(stub, "/tmp/proj", "chromium");
+    expect(result.project).toBe("chromium");
+    expect(result.allProjects).toEqual(["chromium", "firefox"]);
+  });
+
+  it("falls back to first available project when preferred is absent", () => {
+    // gotribe-tribe-membership empirical case: projects [maya, dani]; preferred chromium.
+    const stub = makeSpawnStub(
+      JSON.stringify({
+        config: {
+          projects: [{ name: "maya" }, { name: "dani" }],
+        },
+        suites: [],
+      }),
+    );
+    const result = detectAvailableProject(stub, "/tmp/proj", "chromium");
+    expect(result.project).toBe("maya");
+    expect(result.allProjects).toEqual(["maya", "dani"]);
+  });
+
+  it("returns project=null when --list emits no projects (caller omits --project flag)", () => {
+    const stub = makeSpawnStub(JSON.stringify({ config: {}, suites: [] }));
+    const result = detectAvailableProject(stub, "/tmp/proj", "chromium");
+    expect(result.project).toBeNull();
+    expect(result.allProjects).toEqual([]);
+  });
+
+  it("returns project=null when --list emits non-JSON garbage (graceful degradation)", () => {
+    const stub = makeSpawnStub("Error: playwright not installed\n", 127);
+    const result = detectAvailableProject(stub, "/tmp/proj", "chromium");
+    expect(result.project).toBeNull();
+    expect(result.allProjects).toEqual([]);
+  });
+
+  it("returns project=null when --list emits empty stdout", () => {
+    const stub = makeSpawnStub("");
+    const result = detectAvailableProject(stub, "/tmp/proj", "chromium");
+    expect(result.project).toBeNull();
+  });
+
+  it("strips empty / non-string project names defensively", () => {
+    const stub = makeSpawnStub(
+      JSON.stringify({
+        config: {
+          projects: [{ name: "" }, { name: null }, { name: "maya" }],
+        },
+        suites: [],
+      }),
+    );
+    const result = detectAvailableProject(stub, "/tmp/proj", "chromium");
+    expect(result.project).toBe("maya");
+    expect(result.allProjects).toEqual(["maya"]);
   });
 });
