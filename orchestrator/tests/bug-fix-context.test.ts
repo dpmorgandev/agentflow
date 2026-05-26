@@ -407,6 +407,132 @@ describe("buildBugContextEnvelope — visual-parity", () => {
     const resolvedPaths = envelope.resolvedFiles.map((r) => r.path);
     expect(resolvedPaths.find((p) => p.endsWith(".diff.png"))).toBeUndefined();
   });
+
+  // ─── bug-151: data-screen-id attribute lookup ──────────────────────────
+  it("bug-151: finds nested-route page via data-screen-id attribute (calendar-day at apps/web/app/calendar/day/page.tsx)", () => {
+    // Empirical gotribe-event-calendar 2026-05-22 case: screenId
+    // `calendar-day` maps to `apps/web/app/calendar/day/page.tsx`, NOT
+    // the slug-flat `apps/web/app/calendar-day/page.tsx`. Pre-bug-151
+    // the agent saw `(file missing)` for the slug-flat path + no canonical
+    // fix-site → reached for the ui-kit → bug-093 rejection.
+    writeProjectFile(
+      "docs/screens/webapp/calendar-day.html",
+      "<html><body>calendar-day mockup</body></html>",
+    );
+    writeProjectFile(
+      "apps/web/app/calendar/day/page.tsx",
+      'export default function Page() { return <main data-screen-id="calendar-day">...</main>; }',
+    );
+    // No slug-flat page — only the nested one.
+    const bug = makeBug({
+      id: "bug-parity-calendar-day-token-drift",
+      source: "visual-parity",
+      parity: {
+        screen: "calendar-day",
+        pattern: "token-drift",
+        detail: {
+          missing: [],
+          extra: [],
+          variantDrift: [],
+          styleDrift: [],
+        },
+      },
+    });
+    const envelope = buildBugContextEnvelope({ bug, projectRoot });
+    // bug-151: attribute lookup resolves the canonical fix-site.
+    expect(envelope.text).toMatch(
+      /Canonical fix-site \(data-screen-id="calendar-day".*\).*apps\/web\/app\/calendar\/day\/page\.tsx/,
+    );
+    // Confirm the resolved-files list includes the nested-route path.
+    const resolvedPaths = envelope.resolvedFiles.map((r) => r.path);
+    expect(resolvedPaths).toContain("apps/web/app/calendar/day/page.tsx");
+    // Slug-identity fallback is still in the candidate list but marked
+    // "secondary" since the canonical match resolved. The slug-flat path
+    // doesn't exist on disk → appears in the missingFiles diagnostic
+    // block with the "Secondary guess" reason.
+    expect(envelope.text).toMatch(
+      /calendar-day\/page\.tsx.*Secondary guess \(slug-identity route-named page\)/,
+    );
+  });
+
+  it("bug-151: still matches slug-flat routes via attribute lookup (book-create at apps/web/app/book-create/page.tsx)", () => {
+    // Slug-flat case: book-create maps to apps/web/app/book-create/page.tsx.
+    // Pre-bug-151 the slug-identity heuristic found it. Post-bug-151 the
+    // attribute lookup also finds it. Both should resolve cleanly.
+    writeProjectFile(
+      "docs/screens/webapp/book-create.html",
+      "<html><body>book-create mockup</body></html>",
+    );
+    writeProjectFile(
+      "apps/web/app/book-create/page.tsx",
+      'export default function Page() { return <main data-screen-id="book-create">...</main>; }',
+    );
+    const bug = makeBug({
+      id: "bug-parity-book-create-token-drift",
+      source: "visual-parity",
+      parity: {
+        screen: "book-create",
+        pattern: "token-drift",
+        detail: {
+          missing: [],
+          extra: [],
+          variantDrift: [],
+          styleDrift: [],
+        },
+      },
+    });
+    const envelope = buildBugContextEnvelope({ bug, projectRoot });
+    // Both candidates resolve — attribute match AND slug-identity guess
+    // point at the same file. Diagnostic surfaces the attribute one as
+    // "Canonical fix-site".
+    expect(envelope.text).toMatch(
+      /Canonical fix-site \(data-screen-id="book-create".*\).*apps\/web\/app\/book-create\/page\.tsx/,
+    );
+  });
+
+  it("bug-151: pages WITHOUT data-screen-id are NOT matched (regression — don't false-positive on unrelated pages)", () => {
+    // Scenario: project has multiple pages, only one carries the
+    // expected attribute. The attribute lookup must NOT match the
+    // unrelated pages.
+    writeProjectFile(
+      "docs/screens/webapp/foo-screen.html",
+      "<html><body>foo mockup</body></html>",
+    );
+    writeProjectFile(
+      "apps/web/app/foo/page.tsx",
+      'export default function FooPage() { return <main data-screen-id="foo-screen">...</main>; }',
+    );
+    writeProjectFile(
+      "apps/web/app/bar/page.tsx",
+      "export default function BarPage() { return <main>bar</main>; }", // no data-screen-id
+    );
+    writeProjectFile(
+      "apps/web/app/baz/page.tsx",
+      'export default function BazPage() { return <main data-screen-id="something-else">baz</main>; }',
+    );
+    const bug = makeBug({
+      id: "bug-parity-foo-screen-token-drift",
+      source: "visual-parity",
+      parity: {
+        screen: "foo-screen",
+        pattern: "token-drift",
+        detail: {
+          missing: [],
+          extra: [],
+          variantDrift: [],
+          styleDrift: [],
+        },
+      },
+    });
+    const envelope = buildBugContextEnvelope({ bug, projectRoot });
+    // Only foo/page.tsx (the actual match) should be in resolvedFiles
+    // under the canonical-fix-site reason.
+    const canonicalMatches = envelope.resolvedFiles.filter((r) =>
+      r.reason.includes("Canonical fix-site"),
+    );
+    expect(canonicalMatches).toHaveLength(1);
+    expect(canonicalMatches[0]!.path).toBe("apps/web/app/foo/page.tsx");
+  });
 });
 
 describe("buildBugContextEnvelope — reachability-orphan", () => {

@@ -18,9 +18,103 @@
 //   - orchestrator/src/fix-bugs-loop.ts::dispatchAgentsForBug (caller)
 //   - orchestrator/src/invoke-agent.ts::buildAgentPrompt (consumer)
 
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { join, relative, sep } from "node:path";
 import type { BugEntry } from "@repo/orchestrator-contracts";
+
+/**
+ * bug-151 (2026-05-26) — match `data-screen-id="<id>"` against a page's
+ * source. Tolerant of common JSX shapes:
+ *   data-screen-id="foo"
+ *   data-screen-id={"foo"}
+ *   data-screen-id={`foo`}
+ *   data-screen-id={'foo'}
+ *
+ * The regex is intentionally permissive — false positives on the WRONG
+ * page would be caught when the agent's diff is rejected by bug-093; the
+ * cost of a false-negative (missing the actual page) is higher than a
+ * false-positive (including an unrelated page that the agent then rules
+ * out via Read).
+ */
+function pageMatchesScreenId(absPath: string, screenId: string): boolean {
+  try {
+    const content = readFileSync(absPath, "utf8");
+    const escaped = screenId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const re = new RegExp(
+      `data-screen-id\\s*=\\s*[{"\`']*${escaped}[}"\`']*\\b`,
+    );
+    return re.test(content);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * bug-151 (2026-05-26) — walk `apps/web/app/**\/page.tsx` and return
+ * project-relative paths whose source contains `data-screen-id="<screenId>"`.
+ *
+ * Replaces the pre-bug-151 slug-identity heuristic that assumed
+ * `screenId → apps/web/app/<screenId>/page.tsx`. That assumption misses
+ * nested routes (e.g. `apps/web/app/calendar/day/page.tsx` for screenId
+ * `calendar-day`) — the empirical case in `gotribe-event-calendar`
+ * 2026-05-22 that produced 3 `failureClass: unverified-completion` bugs.
+ *
+ * The `data-screen-id` attribute is the documented contract (per
+ * `.claude/skills/screens/SKILL.md §4e.1` + each web stack-skill's §1c).
+ * Pages already carry the attribute regardless of where they live in the
+ * App Router tree, so attribute lookup is the universal resolution
+ * mechanism.
+ *
+ * Returns an empty array when no match — caller falls back to the
+ * legacy slug-identity candidates AND emits an honest "UNABLE TO LOCATE"
+ * hint in the diagnostic block.
+ *
+ * Sync I/O to keep `resolveFilesForBug` synchronous (back-compat with
+ * existing call shape). Cost: read ~5-15 page.tsx files per project per
+ * dispatch. Cheap vs the LLM dispatch cost.
+ */
+function findPagesByScreenId(projectRoot: string, screenId: string): string[] {
+  const appsWebApp = join(projectRoot, "apps/web/app");
+  if (!existsSync(appsWebApp)) return [];
+  const matches: string[] = [];
+  const stack: string[] = [appsWebApp];
+  while (stack.length > 0) {
+    const dir = stack.pop()!;
+    let entries: string[];
+    try {
+      entries = readdirSync(dir);
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      const abs = join(dir, entry);
+      let isDir = false;
+      try {
+        isDir = statSync(abs).isDirectory();
+      } catch {
+        continue;
+      }
+      if (isDir) {
+        // Skip node_modules + .next + .turbo + similar build dirs
+        if (
+          entry === "node_modules" ||
+          entry === ".next" ||
+          entry === ".turbo" ||
+          entry.startsWith(".")
+        ) {
+          continue;
+        }
+        stack.push(abs);
+      } else if (entry === "page.tsx" || entry === "page.jsx") {
+        if (pageMatchesScreenId(abs, screenId)) {
+          const rel = relative(projectRoot, abs).split(sep).join("/");
+          matches.push(rel);
+        }
+      }
+    }
+  }
+  return matches;
+}
 
 /** Result shape from the envelope builder. */
 export interface BugContextEnvelope {
@@ -127,6 +221,7 @@ function emitFileSection(args: {
  */
 function resolveFilesForBug(
   bug: BugEntry,
+  projectRoot: string,
 ): { relPath: string; reason: string }[] {
   const out: { relPath: string; reason: string }[] = [];
 
@@ -200,13 +295,33 @@ function resolveFilesForBug(
     // diagnostic + no real fix-site → ran maxTurns:8 trying to find
     // the right file → bailed empty-merge.
     //
-    // Multi-path heuristic: include several likely candidates in
-    // priority order. emitFileSection silently drops missing files +
-    // logs them in the diagnostic block, so over-specifying is cheap.
+    // bug-151 (2026-05-26) — attribute lookup FIRST. Glob
+    // `apps/web/app/**/page.tsx` + read each + match
+    // `data-screen-id="<screen>"`. Catches nested-route projects
+    // (e.g. `apps/web/app/calendar/day/page.tsx` for screen `calendar-day`)
+    // that the legacy slug-identity heuristic misses. When the
+    // attribute match resolves, the slug-identity candidates below are
+    // demoted to "secondary" hints — the canonical fix-site has
+    // already been surfaced.
     const screen = bug.parity.screen;
+    const attributeMatches = findPagesByScreenId(projectRoot, screen);
+    for (const rel of attributeMatches) {
+      out.push({
+        relPath: rel,
+        reason: `Canonical fix-site (data-screen-id="${screen}" attribute match, bug-151)`,
+      });
+    }
+    // Multi-path heuristic (legacy): include several likely candidates
+    // in priority order. emitFileSection silently drops missing files +
+    // logs them in the diagnostic block, so over-specifying is cheap.
+    // Kept as fallback for the (rare) case where the page doesn't
+    // carry `data-screen-id` (older projects pre-data-screen-id contract).
     out.push({
       relPath: `apps/web/app/${screen}/page.tsx`,
-      reason: "Likely fix-site #1 (route-named page)",
+      reason:
+        attributeMatches.length > 0
+          ? "Secondary guess (slug-identity route-named page)"
+          : "Likely fix-site #1 (route-named page)",
     });
     out.push({
       relPath: "apps/web/app/page.tsx",
@@ -419,7 +534,7 @@ export function buildBugContextEnvelope(args: {
   const resolved: BugContextEnvelope["resolvedFiles"] = [];
   const missing: BugContextEnvelope["missingFiles"] = [];
 
-  const targets = resolveFilesForBug(bug);
+  const targets = resolveFilesForBug(bug, projectRoot);
   if (targets.length === 0) {
     return { text: "", resolvedFiles: [], missingFiles: [] };
   }
