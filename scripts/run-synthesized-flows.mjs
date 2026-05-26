@@ -304,7 +304,7 @@ export async function runSynthesizedFlows({
     specFiles.length > 0 && noResults && !suspiciouslyShort;
   if (runnerFailedToStart) {
     warnings.push(
-      `runner returned 0 tests in ${totalRunMs}ms despite ${specFiles.length} synthesized spec(s) — Playwright likely failed to start. Common causes: webServer port collision (CI=1 disables reuseExistingServer), pnpm exec resolution failure, missing browser install. stderr (last 300 chars): ${reporterStderr.slice(-300)}`,
+      `runner returned 0 tests in ${totalRunMs}ms despite ${specFiles.length} synthesized spec(s) — Playwright likely failed to start. Common causes: (a) globalSetup ESM evaluation error — e.g. raw \`__dirname\` reference in an ESM module (bug-146); inspect Playwright JSON reporter's \`errors[].message\` for "ReferenceError"; (b) webServer port collision (CI=1 disables reuseExistingServer); (c) pnpm exec resolution failure; (d) missing browser install. stderr (last 300 chars): ${reporterStderr.slice(-300)}`,
     );
   }
   if (webServerTimedOut) {
