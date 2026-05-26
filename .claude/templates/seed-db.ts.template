@@ -50,10 +50,16 @@ import type { APIRequestContext } from "@playwright/test";
  * is the contract that defines what those projects implement.
  */
 
+// bug-147 — resolution chain aligned with bug-070's global-setup.ts fix.
+// Default `:3001` matches the node-fastify majority (book-swap / finance-track /
+// gotribe-*); FastAPI projects override via NEXT_PUBLIC_API_BASE or
+// SEED_BASE_URL env vars.
 const SEED_BASE_URL =
   process.env.SEED_BASE_URL ??
+  process.env.NEXT_PUBLIC_API_BASE ??
   process.env.API_BASE_URL ??
-  "http://127.0.0.1:8000";
+  process.env.NEXT_PUBLIC_API_BASE_URL ??
+  "http://127.0.0.1:3001";
 
 /**
  * Seed fixtures via the gated endpoint. Each top-level key is a table
@@ -77,6 +83,12 @@ export async function seedFixtures(
   request: APIRequestContext,
   fixtures: Record<string, unknown[]>,
 ): Promise<void> {
+  // bug-147 — skip the POST entirely when there are no fixtures to seed.
+  // The factory's playwright-global-setup template ships with a placeholder
+  // `seedFixtures(ctx, {})` block whose contents are comments by default —
+  // calling the API with `{ fixtures: {} }` is a useless round-trip + would
+  // ECONNREFUSED on stacks where the backend isn't on :8000.
+  if (Object.keys(fixtures).length === 0) return;
   const response = await request.post(`${SEED_BASE_URL}/test/seed`, {
     data: { fixtures },
     failOnStatusCode: false,
@@ -101,6 +113,8 @@ export async function cleanupFixtures(
   request: APIRequestContext,
   tables: string[],
 ): Promise<void> {
+  // bug-147 — skip the POST when there are no tables to clean.
+  if (tables.length === 0) return;
   const response = await request.post(`${SEED_BASE_URL}/test/cleanup`, {
     data: { tables },
     failOnStatusCode: false,
