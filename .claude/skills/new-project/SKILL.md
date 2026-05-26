@@ -225,6 +225,7 @@ Steps:
    - Wire root `package.json`:
      - Add `scripts['ui-kit:validate-consumer']: "tsx packages/ui-kit/scripts/validate-consumer.ts 'apps/*/src/**/*.{ts,tsx,js,jsx}'"`
      - Add `devDependencies`: `tsx`, `glob` (runtime deps of `validate-consumer.ts`)
+     - Add `pnpm.onlyBuiltDependencies: ["bcrypt", "esbuild", "sharp", "bufferutil", "utf-8-validate"]` (per bug-153 — pnpm v10 default-disables postinstall scripts for transitively-installed packages; native-binding packages need an explicit opt-in or runtime imports fail with `Cannot find module '*_lib.node'`)
 3. **Design-stage MCP defaults** (refactor-003 mechanic):
    - Copy factory `mcp-defaults-design.json` into project root
    - Invoke `/register-mcp-servers --scope=design --input=mcp-defaults-design.json` (task 041 contract). Safe to re-run — idempotent.

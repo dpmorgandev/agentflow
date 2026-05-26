@@ -24,7 +24,7 @@ The monorepo skeleton with Turborepo configuration, pnpm workspace, and empty ap
 
 ### Root Files
 
-- `package.json` — workspace root with scripts
+- `package.json` — workspace root with scripts AND `pnpm.onlyBuiltDependencies` (per bug-153)
 - `pnpm-workspace.yaml` — defining `apps/*` and `packages/*`
 - `turbo.json` — task pipeline from blueprint lines 2560-2571
 - `tsconfig.json` — base TypeScript config
@@ -60,6 +60,47 @@ The monorepo skeleton with Turborepo configuration, pnpm workspace, and empty ap
   }
 }
 ```
+
+### Root `package.json` — `pnpm.onlyBuiltDependencies` (bug-153)
+
+pnpm v10 (released 2026) disables postinstall scripts for transitively-installed
+packages by default. Native-binding packages (bcrypt, esbuild, sharp, etc.)
+DON'T get their bindings compiled unless their name is whitelisted via the
+root `package.json`'s `pnpm.onlyBuiltDependencies` array. Without this, the
+backend dev server crashes with `Cannot find module '*_lib.node'` on first
+import + Tier 0 of `/build-to-spec-verify` cascade-fails as
+`dev-server-not-responding`.
+
+Root package.json MUST include:
+
+```json
+{
+  "name": "<project-slug>",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": { ... },
+  "devDependencies": { ... },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "bcrypt",
+      "esbuild",
+      "sharp",
+      "bufferutil",
+      "utf-8-validate"
+    ]
+  }
+}
+```
+
+The list above covers the most common natively-built packages across factory
+stacks. Architect / builder agents that introduce a new native-postinstall
+dep (e.g. `argon2`, `better-sqlite3`) MUST add it here in the same commit
+that adds the dep.
+
+Empirical motivator: gotribe-tribe-membership 2026-05-26 — bcrypt-based auth
+project shipped without the field; backend dev server crashed at startup
+with `Cannot find module '...bcrypt_lib.node'`; Tier 0 cascade-fail.
 
 ### Update justfile
 
