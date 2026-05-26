@@ -11,8 +11,15 @@ import type {
   ReviewerOutput as ReviewerOutputType,
   Task,
   TasksV2,
+  BugsYaml,
 } from "@repo/orchestrator-contracts";
-import { GitAgentOutput as GitAgentOutputSchema } from "@repo/orchestrator-contracts";
+import {
+  GitAgentOutput as GitAgentOutputSchema,
+  BugsYamlSchema,
+  ROUND_CONFIGS,
+} from "@repo/orchestrator-contracts";
+import yaml from "js-yaml";
+import { deriveRoundState } from "./round-state.js";
 import type { BudgetTracker } from "./budget-tracker.js";
 import {
   runBuildToSpecVerify as defaultRunBuildToSpecVerify,
@@ -126,6 +133,22 @@ export type InvokeAgentFn = (args: {
    * Back-compat: tests that construct args without this field get N=1.
    */
   attemptN?: number;
+  /**
+   * bug-150 Phase B (2026-05-26) — per-dispatch wall-clock cap override.
+   * When set, takes precedence over `modelConfig.stallTimeoutMs` (the
+   * per-agent default from `.claude/models.yaml`). Used by
+   * `dispatchAgentsForBug` to raise the cap for known-large-surface bug
+   * classes (e.g. systemic-fixer dispatched against `visual-parity` +
+   * `layout-regrouping` needs ~30min vs the 18min default).
+   *
+   * Precedence (highest → lowest):
+   *   1. `cfg.stallTimeoutMsOverride` (test-injection in createInvokeAgent)
+   *   2. `args.stallTimeoutMsOverride` (THIS field — per-dispatch)
+   *   3. `modelConfig.stallTimeoutMs` (per-agent default)
+   *
+   * `null` means "no wall-clock timer" (matches the legacy semantic).
+   */
+  stallTimeoutMsOverride?: number | null;
 }) => Promise<InvokeAgentResult>;
 
 export type GitOpInput =
@@ -657,6 +680,47 @@ export type RunParityVerifyFn = (args: {
  * the parity-smoke. Mobile (expo) features get a future stack-aware
  * variant; v1 ships web only.
  */
+/**
+ * bug-148 — best-effort read of `<projectRoot>/docs/bugs.yaml`. Returns the
+ * validated `BugsYaml` shape when present + parseable, `null` when the file
+ * is missing, and `null` (with stderr warning) when present-but-malformed.
+ *
+ * Caller (`runFeatureGraph`'s entry verify) uses the returned `iteration` +
+ * `bugs[]` to derive the current round + pass `enabledTiers` to
+ * `runBuildToSpecVerify`. On `null` return, the entry verify falls back to
+ * the pre-bug-148 behavior (all tiers fire — back-compat for fresh runs
+ * with no prior bugs.yaml).
+ *
+ * Does NOT throw — malformed bugs.yaml during entry verify is operator-
+ * actionable (orchestrator metrics will show all-tiers verify cost) but
+ * shouldn't abort the run.
+ */
+function readBugsYamlForEntryVerify(projectRoot: string): BugsYaml | null {
+  const bugsPath = pathJoin(projectRoot, "docs", "bugs.yaml");
+  if (!existsSync(bugsPath)) return null;
+  try {
+    const raw = readFileSync(bugsPath, "utf8");
+    const parsed = yaml.load(raw) as unknown;
+    const validated = BugsYamlSchema.safeParse(parsed);
+    if (!validated.success) {
+      // eslint-disable-next-line no-console
+      console.warn(
+        `[feature-graph] bug-148: bugs.yaml present but malformed (${
+          validated.error.issues[0]?.message ?? "unknown"
+        }); entry verify falls back to all-tiers default`,
+      );
+      return null;
+    }
+    return validated.data as BugsYaml;
+  } catch (err) {
+    // eslint-disable-next-line no-console
+    console.warn(
+      `[feature-graph] bug-148: bugs.yaml read failed (${(err as Error).message}); entry verify falls back to all-tiers default`,
+    );
+    return null;
+  }
+}
+
 function featureNeedsParitySmoke(feature: Feature): boolean {
   const hasWebFrontendTask = feature.tasks.some(
     (t) => t.agent === "web-frontend-builder",
@@ -2657,11 +2721,28 @@ export async function runFeatureGraph(
     const verifyRunner =
       ctx.runBuildToSpecVerify ?? defaultRunBuildToSpecVerify;
     try {
+      // bug-148 — read existing bugs.yaml (if any) to derive the current
+      // round + iteration BEFORE the entry verify fires. Pre-bug-148 this
+      // block ran `runBuildToSpecVerify` with hardcoded `iteration: 1` +
+      // no `enabledTiers` field → all 6 tiers fire regardless of round.
+      // On `--resume-feature-graph` against a project whose bugs.yaml has
+      // only Round-1 bugs pending, that burned $1-3 of Tier 4 + 5 LLM
+      // dispatches that should have been deferred to Rounds 3 + 4.
+      // Empirical case: gotribe-event-calendar 2026-05-22 — 38 perceptual
+      // + 6 walkthrough findings filed by the entry verify, stamped
+      // iteration:1, before rounds-orchestrator could scope them.
+      const existingBugs = readBugsYamlForEntryVerify(ctx.projectRoot);
+      const derivedRound = existingBugs
+        ? deriveRoundState(existingBugs.bugs)
+        : 5; // empty/missing bugs.yaml → all-tiers behavior (matches pre-bug-148)
+      const enabledTiers = ROUND_CONFIGS[derivedRound].enabledTiers;
+      const iteration = existingBugs?.iteration ?? 1;
       const verifyArgs: BuildToSpecVerifyContext = {
         projectDir: ctx.projectRoot,
         autoFileBugPlans: true,
         pipelineRunId: ctx.pipelineRunId,
-        iteration: 1,
+        iteration,
+        enabledTiers,
         // feat-068 — thread invokeAgent so build-to-spec-verify can dispatch
         // the perceptual-reviewer agent (Tier 4 vision-LLM detection).
         invokeAgent: ctx.invokeAgent,

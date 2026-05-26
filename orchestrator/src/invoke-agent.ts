@@ -1700,13 +1700,21 @@ async function runLlmAgent(
     cfg.budget.assertUnderBudget(modelConfig.budgetUsd);
 
     // feat-024 Phase B: per-invocation AbortController. Resolved budget is
-    // either an explicit override (tests) or the per-agent value from the
-    // model config. `null` means no liveness probe (e.g. git-agent — but
-    // that path doesn't run an LLM anyway).
+    // either an explicit override (tests / bug-150 Phase B per-dispatch
+    // override) or the per-agent value from the model config. `null`
+    // means no liveness probe (e.g. git-agent — but that path doesn't run
+    // an LLM anyway).
+    //
+    // Precedence (highest → lowest):
+    //   1. cfg.stallTimeoutMsOverride — factory-config-level test injection
+    //   2. args.stallTimeoutMsOverride — bug-150 Phase B per-dispatch
+    //   3. modelConfig.stallTimeoutMs — per-agent default from models.yaml
     const stallTimeoutMs =
       cfg.stallTimeoutMsOverride !== undefined
         ? cfg.stallTimeoutMsOverride
-        : modelConfig.stallTimeoutMs;
+        : args.stallTimeoutMsOverride !== undefined
+          ? args.stallTimeoutMsOverride
+          : modelConfig.stallTimeoutMs;
     const abortController = new AbortController();
     const dispatchedAt = Date.now();
     let lastKeepAliveAt = dispatchedAt;

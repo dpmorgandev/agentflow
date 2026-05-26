@@ -888,8 +888,22 @@ export async function runBuildToSpecVerify(
   // degrades to a no-op (returns ok:true, screensChecked:0) when the project
   // lacks `docs/screens/{platform}/*.html` mockups OR Playwright isn't
   // installed — both cases surface as warnings, not failures.
+  //
+  // bug-148 — Tier 3 (parity) gate now ALSO respects `ctx.enabledTiers`,
+  // mirroring Tier 4 (perceptual) + Tier 5 (walkthrough) at lines ~1035 + ~1091.
+  // Pre-bug-148 parity ran on Round 1 even though feat-073's Round 1
+  // `enabledTiers` is `{0,1,2}`. Now parity skips when Tier 3 isn't in the
+  // set, consistent with the other LLM-driven tiers. Back-compat: undefined
+  // `enabledTiers` (non-rounds callers) falls through to the original behavior.
   let parity: ParityVerifyOutput | undefined;
-  if (ctx.runParity !== false) {
+  const parityTierEnabled =
+    ctx.enabledTiers === undefined || ctx.enabledTiers.has(3);
+  if (!parityTierEnabled) {
+    warnings.push(
+      "parity-verify skipped: Tier 3 not in enabledTiers (round-state gate; feat-073 / bug-148)",
+    );
+  }
+  if (ctx.runParity !== false && parityTierEnabled) {
     const parityVerify = ctx.parityVerify ?? runParityVerify;
     try {
       // bug-071 fix (2026-05-07) — when sharedDevServerHandle is set, pass

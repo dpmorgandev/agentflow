@@ -287,6 +287,80 @@ const DEFAULT_STALL_TIMEOUT_BY_AGENT: Record<string, number | null> = {
 };
 
 /**
+ * bug-150 Phase B (2026-05-26) — per-bug-class wall-clock overrides.
+ *
+ * The default stall caps above assume a "typical" dispatch surface for each
+ * agent. Some (agent, bug-source[, bug-pattern]) combinations have an
+ * empirically-observed larger surface that exceeds the default cap. Listing
+ * them here lifts the cap for the specific combo WITHOUT affecting the
+ * defaults for other dispatches.
+ *
+ * Empirical motivator: `gotribe-event-calendar` 2026-05-22 `/fix-bugs` run
+ *   - 3 of 4 `visual-parity` + `layout-regrouping` bugs dispatched to
+ *     `systemic-fixer` hit `error_stall_timeout: wall-clock-1080000ms`
+ *     (18min default) × 2 attempts each ≈ 72min wall-clock with no progress.
+ *     Calendar-week's smaller fix surface succeeded; the 3 failures all had
+ *     30+ missing kit-component instances.
+ *   - 2 `perceptual-divergence` bugs hit `wall-clock-timeout` on calendar-day
+ *     + calendar-week (large vision-LLM surfaces).
+ *
+ * Schema: outer key is the agent name; inner is `bug.source` (optionally
+ * `.${bug.parity?.pattern}` for further specificity). `resolveStallTimeoutForBugContext`
+ * checks pattern-specific first, then source-only, then falls through to the
+ * per-agent default in FACTORY_DEFAULT_STALL_TIMEOUTS.
+ *
+ * Adding a row here is the right knob when (a) the failure shape is
+ * empirically wall-clock-bound (not turn-budget or token-cost), AND (b)
+ * the class is identifiable from `bug.source` (+ optional pattern). For
+ * deeper structural fixes (e.g. surface-splitting upstream), see
+ * `plans/active/bug-150-*.md` §Phase C.
+ */
+const FACTORY_PER_BUG_CLASS_STALL_OVERRIDES: Record<
+  string,
+  Record<string, number>
+> = {
+  "systemic-fixer": {
+    // bug-150 — layout-regrouping has 20-33 missing kit-component
+    // instances + 7-14 extras per screen. 12-turn × cross-file Read +
+    // Edit budget needs ~25-30min wall-clock; 30 covers the long tail.
+    "visual-parity.layout-regrouping": 30 * 60 * 1000,
+  },
+  "perceptual-reviewer": {
+    // bug-150 — large-surface vision-LLM screens (calendar week + day
+    // views with 12+ high-detail elements) exceed the 5-min default.
+    // 10min covers the empirical wall-clock-timeout cases without
+    // changing the default for typical screens (~30-60s per).
+    "perceptual-divergence": 10 * 60 * 1000,
+  },
+};
+
+/**
+ * bug-150 Phase B — resolve the stall timeout for a per-bug dispatch.
+ * Checks the per-bug-class override table first (most-specific to
+ * least-specific: `<source>.<pattern>` then `<source>`) and falls back
+ * to the per-agent default. Returns `undefined` when no override
+ * applies — caller should fall back to its existing per-agent resolution.
+ *
+ * Exported for use by `fix-bugs-loop.ts::dispatchAgentsForBug`.
+ */
+export function resolveStallTimeoutForBugContext(
+  agent: string,
+  bugSource: string,
+  bugPattern?: string,
+): number | undefined {
+  const agentOverrides = FACTORY_PER_BUG_CLASS_STALL_OVERRIDES[agent];
+  if (!agentOverrides) return undefined;
+  // Most-specific first: source.pattern
+  if (bugPattern) {
+    const specific = agentOverrides[`${bugSource}.${bugPattern}`];
+    if (specific !== undefined) return specific;
+  }
+  // Fall back to source-only
+  const sourceOnly = agentOverrides[bugSource];
+  return sourceOnly;
+}
+
+/**
  * Factory default auth provider. Subscription mode is chosen so the factory
  * operator's Claude Max quota covers SDK calls (zero incremental cost). A
  * public-product distribution can override this build-time constant in

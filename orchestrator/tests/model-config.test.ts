@@ -7,6 +7,7 @@ import {
   readModelConfig,
   readProviderConfig,
   readStallTimeoutMode,
+  resolveStallTimeoutForBugContext,
 } from "../src/model-config.js";
 
 let tmpDir: string;
@@ -572,5 +573,90 @@ describe("readProviderConfig — standalone", () => {
     const cfg = readProviderConfig(tmpDir, { globalPath, projectPath });
     expect(cfg.provider).toBe("bedrock");
     expect(cfg.awsRegion).toBe("us-east-2");
+  });
+});
+
+// ─── bug-150 Phase B: per-bug-class stall-timeout overrides ──────────────
+
+describe("resolveStallTimeoutForBugContext (bug-150 Phase B)", () => {
+  it("returns 30 min for systemic-fixer + visual-parity + layout-regrouping", () => {
+    expect(
+      resolveStallTimeoutForBugContext(
+        "systemic-fixer",
+        "visual-parity",
+        "layout-regrouping",
+      ),
+    ).toBe(30 * 60 * 1000);
+  });
+
+  it("returns 10 min for perceptual-reviewer + perceptual-divergence (any pattern)", () => {
+    expect(
+      resolveStallTimeoutForBugContext(
+        "perceptual-reviewer",
+        "perceptual-divergence",
+      ),
+    ).toBe(10 * 60 * 1000);
+  });
+
+  it("returns undefined for systemic-fixer + visual-parity + token-drift (no override; falls back to per-agent default)", () => {
+    expect(
+      resolveStallTimeoutForBugContext(
+        "systemic-fixer",
+        "visual-parity",
+        "token-drift",
+      ),
+    ).toBeUndefined();
+  });
+
+  it("returns undefined for bug-fixer (no per-class overrides — uses per-agent default)", () => {
+    expect(
+      resolveStallTimeoutForBugContext(
+        "bug-fixer",
+        "visual-parity",
+        "layout-regrouping",
+      ),
+    ).toBeUndefined();
+  });
+
+  it("returns undefined for unknown agent", () => {
+    expect(
+      resolveStallTimeoutForBugContext(
+        "unknown-agent",
+        "visual-parity",
+        "layout-regrouping",
+      ),
+    ).toBeUndefined();
+  });
+
+  it("source-only match works without pattern (falls back to source-key)", () => {
+    // perceptual-divergence has source-only override; passing no pattern
+    // should still resolve to 10min.
+    expect(
+      resolveStallTimeoutForBugContext(
+        "perceptual-reviewer",
+        "perceptual-divergence",
+        undefined,
+      ),
+    ).toBe(10 * 60 * 1000);
+  });
+
+  it("most-specific-wins: source.pattern override beats source-only when both present", () => {
+    // systemic-fixer only has visual-parity.layout-regrouping (no source-only
+    // visual-parity entry); pattern-specific wins. Confirms the precedence
+    // order — pattern-specific checked first.
+    expect(
+      resolveStallTimeoutForBugContext(
+        "systemic-fixer",
+        "visual-parity",
+        "layout-regrouping",
+      ),
+    ).toBe(30 * 60 * 1000);
+    expect(
+      resolveStallTimeoutForBugContext(
+        "systemic-fixer",
+        "visual-parity",
+        "token-drift", // no specific override → returns undefined (no source-only match either)
+      ),
+    ).toBeUndefined();
   });
 });

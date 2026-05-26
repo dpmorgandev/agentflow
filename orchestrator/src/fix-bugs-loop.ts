@@ -22,6 +22,7 @@ import { clusterBugs } from "./cluster-bugs.js";
 import type { BuildToSpecVerifyContext } from "./build-to-spec-verify.js";
 import type { InvokeAgentFn } from "./feature-graph.js";
 import { seedWorktree } from "./invoke-agent.js";
+import { resolveStallTimeoutForBugContext } from "./model-config.js";
 import { PauseSignal } from "./pause.js";
 import {
   formatProtectedFileViolations,
@@ -1905,6 +1906,16 @@ async function dispatchAgentsForBug(args: {
       agent,
       ...syntheticTaskBase,
     };
+    // bug-150 Phase B — per-bug-class stall-timeout override. Bumps the
+    // wall-clock cap for known-large-surface (agent, source[, pattern])
+    // combinations (e.g. systemic-fixer × visual-parity × layout-regrouping
+    // needs ~30min vs the 18min default). Falls through to the per-agent
+    // default when no override matches.
+    const stallOverride = resolveStallTimeoutForBugContext(
+      agent,
+      bug.source,
+      bug.parity?.pattern,
+    );
     const result = await ctx.invokeAgent({
       agent,
       cwd: worktreeCwd,
@@ -1916,6 +1927,9 @@ async function dispatchAgentsForBug(args: {
       },
       ...(preLoadEnvelope.text.length > 0
         ? { preLoadedContext: preLoadEnvelope.text }
+        : {}),
+      ...(stallOverride !== undefined
+        ? { stallTimeoutMsOverride: stallOverride }
         : {}),
     });
     costUsd += result.costUsd;
@@ -2176,34 +2190,98 @@ function applyFlappingDetection(args: {
  *   - plans/active/bug-073-fix-bugs-loop-cant-fix-flow-bugs-without-feat-050.md §Phase B
  *   - feat-050 (the structural fix this complements; ships in parallel)
  */
-function detectConvergedFailure(bug: BugEntry): {
+/**
+ * bug-149 (2026-05-26) — extract `blocked-on:bug-<id>` references from an
+ * errorLog entry. Returns the list of bug-ids the agent named as blockers
+ * (typically 1; the regex tolerates multiple matches in the same entry).
+ *
+ * Agents (bug-fixer / systemic-fixer) emit messages of the form
+ *   `[<agent>] blocked-on:bug-compile-tooling-pre-flight; <reason>`
+ * when they detect that the current bug cannot be fixed until another
+ * bug resolves. The convergence detector treats this case specially —
+ * see `detectConvergedFailure` below.
+ */
+const BLOCKED_ON_RE = /blocked-on:(bug-[a-z0-9-]+)/g;
+function extractBlockedOnReferences(entry: string): string[] {
+  const matches: string[] = [];
+  for (const m of entry.matchAll(BLOCKED_ON_RE)) {
+    if (m[1]) matches.push(m[1]);
+  }
+  return matches;
+}
+
+function detectConvergedFailure(
+  bug: BugEntry,
+  allBugs?: readonly BugEntry[],
+): {
   converged: boolean;
   reason: string;
+  /** bug-149: set when convergence would fire but at least one
+   * `blocked-on:bug-<id>` reference points at a pending/in-progress
+   * bug — caller defers retry rather than failing. */
+  blockedOnSkip?: { referencedBugId: string; referencedStatus: string };
 } {
   const entries = bug.errorLog;
   if (entries.length < 2) return { converged: false, reason: "" };
   const a = entries[entries.length - 1] ?? "";
   const b = entries[entries.length - 2] ?? "";
-  if (a === b && a.length > 0) {
+  const byteIdentical = a === b && a.length > 0;
+  // Permissive: first 200 chars match. Catches messages with trailing
+  // pid / timestamp / counter variation but identical failure shape.
+  const NEAR_PREFIX = 200;
+  const nearIdentical =
+    !byteIdentical &&
+    a.length >= NEAR_PREFIX &&
+    b.length >= NEAR_PREFIX &&
+    a.slice(0, NEAR_PREFIX) === b.slice(0, NEAR_PREFIX);
+
+  if (!byteIdentical && !nearIdentical) {
+    return { converged: false, reason: "" };
+  }
+
+  // bug-149 — Before declaring convergence, check whether the message
+  // reports a cross-bug `blocked-on:bug-X` sequencing wait. If both
+  // last-2 entries contain such a reference AND the referenced bug is
+  // still pending/in-progress in this run, the agent is NOT failing on
+  // a known-dead-end retry — it's waiting on a cascade-root that hasn't
+  // resolved yet. Skip convergence escalation; the caller leaves the
+  // bug at `pending` so a subsequent outer iteration can retry once the
+  // cascade-root clears.
+  if (allBugs && allBugs.length > 0) {
+    const refsA = extractBlockedOnReferences(a);
+    const refsB = extractBlockedOnReferences(b);
+    if (refsA.length > 0 && refsB.length > 0) {
+      const overlap = refsA.filter((id) => refsB.includes(id));
+      for (const refId of overlap) {
+        const referenced = allBugs.find((x) => x.id === refId);
+        if (
+          referenced &&
+          (referenced.status === "pending" ||
+            referenced.status === "in-progress")
+        ) {
+          return {
+            converged: false,
+            reason: "",
+            blockedOnSkip: {
+              referencedBugId: refId,
+              referencedStatus: referenced.status,
+            },
+          };
+        }
+      }
+    }
+  }
+
+  if (byteIdentical) {
     return {
       converged: true,
       reason: `last 2 errorLog entries byte-identical: ${a.slice(0, 80).replace(/\n/g, " ")}${a.length > 80 ? "..." : ""}`,
     };
   }
-  // Permissive: first 200 chars match. Catches messages with trailing
-  // pid / timestamp / counter variation but identical failure shape.
-  const NEAR_PREFIX = 200;
-  if (
-    a.length >= NEAR_PREFIX &&
-    b.length >= NEAR_PREFIX &&
-    a.slice(0, NEAR_PREFIX) === b.slice(0, NEAR_PREFIX)
-  ) {
-    return {
-      converged: true,
-      reason: `last 2 errorLog entries near-identical (first ${NEAR_PREFIX} chars match): ${a.slice(0, 80).replace(/\n/g, " ")}...`,
-    };
-  }
-  return { converged: false, reason: "" };
+  return {
+    converged: true,
+    reason: `last 2 errorLog entries near-identical (first ${NEAR_PREFIX} chars match): ${a.slice(0, 80).replace(/\n/g, " ")}...`,
+  };
 }
 
 /**
@@ -2216,8 +2294,22 @@ function detectConvergedFailure(bug: BugEntry): {
  *   2. attempts >= maxAttempts → `failed` (existing cap)
  *   3. Otherwise → `pending` (next iteration will retry)
  */
-function transitionFailedDispatch(bug: BugEntry): "failed" | "pending" {
-  const conv = detectConvergedFailure(bug);
+function transitionFailedDispatch(
+  bug: BugEntry,
+  allBugs?: readonly BugEntry[],
+): "failed" | "pending" {
+  const conv = detectConvergedFailure(bug, allBugs);
+  if (conv.blockedOnSkip) {
+    // bug-149 — convergence WOULD fire but the message names a
+    // cross-bug `blocked-on:bug-X` wait + the referenced bug is still
+    // pending/in-progress. Stay at `pending` so a subsequent outer
+    // iteration can retry after the cascade-root clears.
+    bug.errorLog.push(
+      `[bug-073-convergence-detector] last 2 errorLog entries byte-identical but match blocked-on:${conv.blockedOnSkip.referencedBugId} pattern + referenced bug is still ${conv.blockedOnSkip.referencedStatus}; holding retry until next iteration (per bug-149)`,
+    );
+    bug.status = "pending";
+    return "pending";
+  }
   if (conv.converged) {
     bug.errorLog.push(
       `[bug-073-convergence-detector] ${conv.reason} — escalating to failed without exhausting maxAttempts cap (saved ${bug.maxAttempts - bug.attempts} retry slot${bug.maxAttempts - bug.attempts === 1 ? "" : "s"})`,
@@ -2599,7 +2691,8 @@ export async function runFixBugsLoop(
           // Falls back to the maxAttempts cap when no convergence
           // signal is present. Leaves the bug `pending` for a
           // subsequent iteration's retry pool when neither fires.
-          if (transitionFailedDispatch(bug) === "failed") failedCount += 1;
+          if (transitionFailedDispatch(bug, doc.bugs) === "failed")
+            failedCount += 1;
         }
         // Persist after each bug so a crash mid-iteration leaves a usable
         // checkpoint for resume.
@@ -2827,7 +2920,8 @@ export async function runFixBugsLoop(
               // bug-073 Phase B — convergence detector escalates early
               // on identical consecutive failures (e.g. recurring EBUSY
               // worktree teardown across attempts).
-              if (transitionFailedDispatch(bug) === "failed") failedCount += 1;
+              if (transitionFailedDispatch(bug, doc.bugs) === "failed")
+                failedCount += 1;
             }
             continue;
           }
@@ -2836,7 +2930,8 @@ export async function runFixBugsLoop(
             for (const bug of result.unit.bugs) {
               for (const entry of result.errorLog) bug.errorLog.push(entry);
               // bug-073 Phase B — convergence detector.
-              if (transitionFailedDispatch(bug) === "failed") failedCount += 1;
+              if (transitionFailedDispatch(bug, doc.bugs) === "failed")
+                failedCount += 1;
             }
             continue;
           }
@@ -2884,7 +2979,7 @@ export async function runFixBugsLoop(
               );
               for (const bug of result.unit.bugs) {
                 for (const entry of formatted) bug.errorLog.push(entry);
-                if (transitionFailedDispatch(bug) === "failed") {
+                if (transitionFailedDispatch(bug, doc.bugs) === "failed") {
                   failedCount += 1;
                 }
               }
@@ -2924,7 +3019,8 @@ export async function runFixBugsLoop(
               // on identical consecutive merge-cascade failures (the
               // empirical reading-log-02 pattern: same merge-conflict
               // signature across 2+ attempts).
-              if (transitionFailedDispatch(bug) === "failed") failedCount += 1;
+              if (transitionFailedDispatch(bug, doc.bugs) === "failed")
+                failedCount += 1;
             }
           }
         }

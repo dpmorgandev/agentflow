@@ -300,6 +300,115 @@ describe("runFixBugsLoop — per-bug attempt cap", () => {
     expect(lastEntry).toMatch(/near-identical/);
   });
 
+  it("bug-149: convergence detector SKIPS escalation when message matches blocked-on:bug-<id> AND referenced bug is still pending", async () => {
+    // Reproduces the empirical gotribe-event-calendar 2026-05-22 scenario:
+    // a downstream bug returns `blocked-on:bug-X` byte-identical twice in
+    // a row while cascade-root bug-X is still in-flight. Pre-bug-149 the
+    // convergence detector marked the downstream `failed`. Post-bug-149
+    // it stays `pending` so the next outer iteration can retry once X
+    // resolves.
+    //
+    // Setup: cascade-root returns a UNIQUE error per call (never converges,
+    // stays pending across iterations). Downstream returns BYTE-IDENTICAL
+    // blocked-on:cascade-root message. Across multiple outer iterations the
+    // downstream's last-2 errorLog entries become byte-identical → bug-149
+    // skip fires → downstream stays pending.
+    let cascadeCalls = 0;
+    const invoke: InvokeAgentFn = async (args) => {
+      const taskStatus: Record<string, "completed" | "failed"> = {};
+      const errors: Record<string, string> = {};
+      for (const t of args.tasks) {
+        taskStatus[t.id] = "failed";
+        if (t.id.includes("cascade-root")) {
+          cascadeCalls += 1;
+          // Unique error per call — cascade-root never converges, stays
+          // pending → keeps satisfying bug-149's "referenced bug still
+          // pending" check on the downstream's convergence-attempt.
+          errors[t.id] = `cascade-root attempt ${cascadeCalls}: unique-suffix`;
+        } else {
+          // BYTE-IDENTICAL blocked-on message — convergence-check fires
+          // on downstream after 2 attempts. bug-149 should skip it.
+          errors[t.id] =
+            "[bug-fixer] blocked-on:bug-compile-cascade-root-stays-pending; dev-server compile class";
+        }
+      }
+      return { taskStatus, errors, costUsd: 0.05 };
+    };
+    writeBugsYamlDoc([
+      makeBug({
+        id: "bug-compile-cascade-root-stays-pending",
+        maxAttempts: 10, // high enough that it never escalates during this test
+        status: "pending",
+      }),
+      makeBug({
+        id: "bug-orphan-downstream-blocked",
+        maxAttempts: 10,
+        status: "pending",
+      }),
+    ]);
+    const result = await runFixBugsLoop(makeCtx(invoke, cleanVerify));
+    void result;
+    const doc = readBugsYamlDoc();
+    const downstream = doc.bugs.find(
+      (b) => b.id === "bug-orphan-downstream-blocked",
+    )!;
+    // bug-149 — downstream stays `pending` even with byte-identical errors.
+    expect(downstream.status).toBe("pending");
+    expect(downstream.failureClass).not.toBe("convergence-no-progress");
+    // At least one errorLog entry should be the bug-149 skip-marker.
+    const hasSkipMarker = downstream.errorLog.some(
+      (e) =>
+        e.includes("bug-149") &&
+        e.includes("holding retry until next iteration"),
+    );
+    expect(hasSkipMarker).toBe(true);
+  });
+
+  it("bug-149: convergence detector DOES escalate blocked-on:bug-<id> when referenced bug is already failed", async () => {
+    // Inverse: cascade-root is already `failed` → blocked-on-skip does NOT
+    // apply → convergence escalates downstream normally.
+    const invoke: InvokeAgentFn = async (args) => {
+      return {
+        taskStatus: Object.fromEntries(
+          args.tasks.map((t) => [t.id, "failed"] as const),
+        ),
+        errors: Object.fromEntries(
+          args.tasks.map(
+            (t) =>
+              [
+                t.id,
+                "[bug-fixer] blocked-on:bug-compile-cascade-root-failed; never resolved",
+              ] as const,
+          ),
+        ),
+        costUsd: 0.05,
+      };
+    };
+    writeBugsYamlDoc([
+      makeBug({
+        id: "bug-compile-cascade-root-failed",
+        maxAttempts: 3,
+        status: "failed",
+        attempts: 3,
+      }),
+      makeBug({
+        id: "bug-orphan-downstream-fail",
+        maxAttempts: 3,
+        status: "pending",
+      }),
+    ]);
+    const result = await runFixBugsLoop(makeCtx(invoke, cleanVerify));
+    void result;
+    const doc = readBugsYamlDoc();
+    const downstream = doc.bugs.find(
+      (b) => b.id === "bug-orphan-downstream-fail",
+    )!;
+    // Referenced bug is failed → bug-149 skip does NOT apply → convergence
+    // detector fires + downstream marked failed with convergence-no-progress.
+    expect(downstream.status).toBe("failed");
+    expect(downstream.failureClass).toBe("convergence-no-progress");
+  });
+
   it("succeeds when a bug passes within its attempt cap", async () => {
     let attempt = 0;
     const invoke: InvokeAgentFn = async (args) => {

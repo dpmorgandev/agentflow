@@ -1,6 +1,7 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import yaml from "js-yaml";
 import type {
   Feature,
   FeatureGraphProgress,
@@ -2600,6 +2601,185 @@ describe("runFeatureGraph — feat-026 fix-bugs-loop wiring", () => {
     // verify.ok=false triggers the gate; loop runs but reports no-bugs
     expect(loopCalled).toBe(1);
     expect(result.bugLoopResult!.status).toBe("no-bugs");
+  });
+});
+
+// ─── bug-148: entry-verify honors enabledTiers + iteration from bugs.yaml ─
+//
+// Pre-bug-148, the post-merge entry verify in runFeatureGraph fired
+// `runBuildToSpecVerify` with `iteration: 1` hardcoded + no `enabledTiers`
+// → all 6 tiers fire regardless of round. On `--resume-feature-graph`
+// against a project whose bugs.yaml has only Round-1 bugs pending, that
+// burned $1-3 of Tier 4 + 5 LLM dispatches that should have been deferred
+// to Rounds 3 + 4. bug-148 reads bugs.yaml first + derives round + passes
+// the appropriate enabledTiers + propagates the iteration counter.
+describe("runFeatureGraph — bug-148 entry-verify honors round gate + iteration", () => {
+  const featA = (): import("@repo/orchestrator-contracts").Feature =>
+    buildFeature({
+      id: "feat-a",
+      worktree: "feat-a",
+      branch: "feat/a",
+    });
+
+  const tasksFor = (
+    f: import("@repo/orchestrator-contracts").Feature,
+  ): TasksV2 => ({
+    version: "2.0",
+    features: [f],
+    warnings: [],
+  });
+
+  function writeBugsYaml(
+    projectRoot: string,
+    doc: Record<string, unknown>,
+  ): void {
+    mkdirSync(join(projectRoot, "docs"), { recursive: true });
+    writeFileSync(
+      join(projectRoot, "docs", "bugs.yaml"),
+      yaml.dump(doc),
+      "utf8",
+    );
+  }
+
+  it("empty bugs.yaml → entry verify gets ALL_TIERS (back-compat — Round 5 derivation when no pending bugs)", async () => {
+    // No bugs.yaml written → readBugsYamlForEntryVerify returns null → Round 5
+    // → enabledTiers includes all 6 tiers (matches pre-bug-148 behavior on fresh runs).
+    let capturedTiers: ReadonlySet<number> | undefined;
+    let capturedIteration: number | undefined;
+    await runFeatureGraph(
+      tasksFor(featA()),
+      makeCtx(mkOkInvoke(), {
+        skipBuildToSpecVerify: false,
+        skipFixBugsLoop: true,
+        runBuildToSpecVerify: async (args) => {
+          capturedTiers = args.enabledTiers;
+          capturedIteration = args.iteration;
+          return {
+            ok: true,
+            reachability: {
+              orphanComponents: [],
+              orphanRoutes: [],
+              scannedFiles: 0,
+              ignoredByAllowComment: [],
+            },
+            flows: { passed: [], failed: [], generated: [] },
+            bugPlansFiled: [],
+            costUsd: 0,
+            durationMs: 0,
+            warnings: [],
+          };
+        },
+      }),
+    );
+    expect(capturedTiers).toBeDefined();
+    expect([...capturedTiers!].sort()).toEqual([0, 1, 2, 3, 4, 5]);
+    expect(capturedIteration).toBe(1);
+  });
+
+  it("bugs.yaml with only Round-1 pending bugs → entry verify gets enabledTiers = {0,1,2}", async () => {
+    // Write a bugs.yaml with one reachability-orphan bug pending — derives Round 1.
+    writeBugsYaml(projectRoot, {
+      version: "1.0",
+      generated_at: "2026-05-26T12:00:00.000Z",
+      project_name: "test-proj",
+      source_run_id: "test-run-001",
+      iteration: 3,
+      iteration_cap: 5,
+      bugs: [
+        {
+          id: "bug-orphan-pool",
+          iteration: 1,
+          source: "reachability-orphan",
+          severity: "P0",
+          summary: "exported but never imported",
+          orphan: {
+            componentPath: "apps/api/src/db/index.ts",
+            exportNames: ["pool"],
+            suggestedImporters: ["apps/api/src/app.ts"],
+          },
+          owningFeature: null,
+          affectsFiles: ["apps/api/src/db/index.ts"],
+          agentSequence: ["bug-fixer"],
+          status: "pending",
+          attempts: 0,
+          maxAttempts: 3,
+          flapResets: 0,
+          resolvedInIteration: null,
+          bugPlanPath: "active/bug-orphan-pool.md",
+          errorLog: [],
+        },
+      ],
+    });
+    let capturedTiers: ReadonlySet<number> | undefined;
+    let capturedIteration: number | undefined;
+    await runFeatureGraph(
+      tasksFor(featA()),
+      makeCtx(mkOkInvoke(), {
+        skipBuildToSpecVerify: false,
+        skipFixBugsLoop: true,
+        runBuildToSpecVerify: async (args) => {
+          capturedTiers = args.enabledTiers;
+          capturedIteration = args.iteration;
+          return {
+            ok: false,
+            reachability: {
+              orphanComponents: [],
+              orphanRoutes: [],
+              scannedFiles: 0,
+              ignoredByAllowComment: [],
+            },
+            flows: { passed: [], failed: [], generated: [] },
+            bugPlansFiled: [],
+            costUsd: 0,
+            durationMs: 0,
+            warnings: [],
+          };
+        },
+      }),
+    );
+    expect(capturedTiers).toBeDefined();
+    expect([...capturedTiers!].sort()).toEqual([0, 1, 2]);
+    // Iteration counter propagated from bugs.yaml top-level (was hardcoded
+    // to 1 pre-bug-148).
+    expect(capturedIteration).toBe(3);
+  });
+
+  it("malformed bugs.yaml → entry verify falls back to ALL_TIERS (graceful degradation)", async () => {
+    mkdirSync(join(projectRoot, "docs"), { recursive: true });
+    writeFileSync(
+      join(projectRoot, "docs", "bugs.yaml"),
+      "not: valid: yaml: at all: -\n  - this: is: garbage:",
+      "utf8",
+    );
+    let capturedTiers: ReadonlySet<number> | undefined;
+    await runFeatureGraph(
+      tasksFor(featA()),
+      makeCtx(mkOkInvoke(), {
+        skipBuildToSpecVerify: false,
+        skipFixBugsLoop: true,
+        runBuildToSpecVerify: async (args) => {
+          capturedTiers = args.enabledTiers;
+          return {
+            ok: true,
+            reachability: {
+              orphanComponents: [],
+              orphanRoutes: [],
+              scannedFiles: 0,
+              ignoredByAllowComment: [],
+            },
+            flows: { passed: [], failed: [], generated: [] },
+            bugPlansFiled: [],
+            costUsd: 0,
+            durationMs: 0,
+            warnings: [],
+          };
+        },
+      }),
+    );
+    // Malformed yaml → null → Round 5 fallback → all tiers fire (no
+    // cost-leak guard, but the run isn't aborted either).
+    expect(capturedTiers).toBeDefined();
+    expect([...capturedTiers!].sort()).toEqual([0, 1, 2, 3, 4, 5]);
   });
 });
 

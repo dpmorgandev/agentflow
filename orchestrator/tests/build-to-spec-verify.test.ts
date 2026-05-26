@@ -995,6 +995,63 @@ describe("runBuildToSpecVerify — parity-verify integration (feat-028)", () => 
     expect(result.ok).toBe(true);
   });
 
+  it("bug-148 — does NOT call parityVerify when enabledTiers excludes Tier 3", async () => {
+    let parityCalls = 0;
+    const result = await runBuildToSpecVerify({
+      projectDir,
+      ...BENIGN_NO_FLOWS_OR_PERCEPTUAL,
+      bootDevServer: stubBootDevServer,
+      enabledTiers: new Set<0 | 1 | 2 | 3 | 4 | 5>([0, 1, 2]),
+      runScript: async ({ script }) =>
+        script.includes("audit-app-reachability")
+          ? stubReachOk()
+          : stubSynthOk(),
+      parityVerify: async () => {
+        parityCalls += 1;
+        return {
+          ok: true,
+          screensChecked: 4,
+          divergences: [],
+          warnings: [],
+          durationMs: 100,
+          costUsd: 0,
+        };
+      },
+    });
+    expect(parityCalls).toBe(0);
+    expect(result.parity).toBeUndefined();
+    // Should emit the round-state-gate warning matching the Tier 4 + 5 shape.
+    expect(
+      result.warnings.some((w) => w.includes("parity-verify skipped")),
+    ).toBe(true);
+  });
+
+  it("bug-148 — DOES call parityVerify when enabledTiers includes Tier 3 (Round 2+)", async () => {
+    let parityCalls = 0;
+    await runBuildToSpecVerify({
+      projectDir,
+      ...BENIGN_NO_FLOWS_OR_PERCEPTUAL,
+      bootDevServer: stubBootDevServer,
+      enabledTiers: new Set<0 | 1 | 2 | 3 | 4 | 5>([0, 1, 2, 3]),
+      runScript: async ({ script }) =>
+        script.includes("audit-app-reachability")
+          ? stubReachOk()
+          : stubSynthOk(),
+      parityVerify: async () => {
+        parityCalls += 1;
+        return {
+          ok: true,
+          screensChecked: 4,
+          divergences: [],
+          warnings: [],
+          durationMs: 100,
+          costUsd: 0,
+        };
+      },
+    });
+    expect(parityCalls).toBe(1);
+  });
+
   it("flips top-level ok:false when parity has divergences (otherwise green)", async () => {
     const result = await runBuildToSpecVerify({
       projectDir,
