@@ -2,10 +2,20 @@
 // and write the output to docs/_tmp-verify-output.json for inspection. The
 // canonical production path is `feature-graph.ts` (Mode B) or
 // `fix-bugs-loop.ts` (the loop); this script is the standalone probe for
-// running all 6 tiers (build-sanity / reachability / synth-flows / parity /
+// running the 6 tiers (build-sanity / reachability / synth-flows / parity /
 // perceptual / walkthrough) against a single project on demand.
 //
-// Usage: pnpm --filter orchestrator exec tsx scripts/run-verifier.ts <projectDir>
+// Usage:
+//   pnpm --filter orchestrator exec tsx scripts/run-verifier.ts <projectDir>
+//   pnpm --filter orchestrator exec tsx scripts/run-verifier.ts <projectDir> --enabled-tiers=0,1,2
+//   pnpm --filter orchestrator exec tsx scripts/run-verifier.ts <projectDir> --round=1
+//
+// --enabled-tiers=<list>: restrict the run to a subset of tiers (e.g. `0,1,2`
+//   for Round 1 STRUCTURAL only — cheap initial probe before paying for
+//   parity/perceptual/walkthrough). Default: all 6 tiers fire.
+// --round=N: shorthand for the canonical feat-073 round → tier map:
+//   round 1 → 0,1,2 ; round 2 → 0,1,2,3 ; round 3 → 0,1,2,3,4 ;
+//   round 4 → 0,1,2,3,4,5 ; round 5 → 0,1,2,3,4,5.
 //
 // Wires invokeAgent + BudgetTracker so Tier 4 (perceptual) + Tier 5
 // (walkthrough) actually fire — without this plumbing they silently skip
@@ -23,10 +33,53 @@ import { createInvokeAgent } from "../src/invoke-agent.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
-const projectDir = resolve(process.argv[2] ?? process.cwd());
+const args = process.argv.slice(2);
+const positional = args.filter((a) => !a.startsWith("--"));
+const flags = new Map(
+  args
+    .filter((a) => a.startsWith("--"))
+    .map((a) => {
+      const eq = a.indexOf("=");
+      return eq === -1
+        ? [a.slice(2), "true"]
+        : [a.slice(2, eq), a.slice(eq + 1)];
+    }),
+);
+
+const projectDir = resolve(positional[0] ?? process.cwd());
 if (!existsSync(projectDir)) {
   console.error(`projectDir not found: ${projectDir}`);
   process.exit(2);
+}
+
+// --enabled-tiers=0,1,2 OR --round=N: restrict which tiers fire.
+// feat-073 round → tier map. Round 5 enables all 6 tiers (final-gate);
+// rounds 4 + 5 are identical in tier coverage.
+const ROUND_TO_TIERS: Record<string, number[]> = {
+  "1": [0, 1, 2],
+  "2": [0, 1, 2, 3],
+  "3": [0, 1, 2, 3, 4],
+  "4": [0, 1, 2, 3, 4, 5],
+  "5": [0, 1, 2, 3, 4, 5],
+};
+
+let enabledTiers: Set<number> | undefined;
+const tiersFlag = flags.get("enabled-tiers");
+const roundFlag = flags.get("round");
+if (tiersFlag) {
+  enabledTiers = new Set(
+    tiersFlag
+      .split(",")
+      .map((s) => parseInt(s.trim(), 10))
+      .filter((n) => Number.isFinite(n)),
+  );
+} else if (roundFlag) {
+  const tiers = ROUND_TO_TIERS[roundFlag];
+  if (!tiers) {
+    console.error(`unknown --round value: ${roundFlag} (expected 1-5)`);
+    process.exit(2);
+  }
+  enabledTiers = new Set(tiers);
 }
 
 const factoryRoot = resolve(__dirname, "../..");
@@ -49,6 +102,11 @@ async function main() {
     flags: [],
     pipelineRunId,
   });
+  if (enabledTiers) {
+    console.log(
+      `enabledTiers: ${[...enabledTiers].sort().join(",")} (subset run — pass no flags to fire all 6 tiers)`,
+    );
+  }
   const result = await runBuildToSpecVerify({
     projectDir,
     factoryRoot,
@@ -56,6 +114,7 @@ async function main() {
     pipelineRunId,
     iteration: 1,
     invokeAgent,
+    ...(enabledTiers ? { enabledTiers } : {}),
   });
   const elapsedMs = Date.now() - startedAt;
 
