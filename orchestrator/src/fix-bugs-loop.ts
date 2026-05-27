@@ -2581,7 +2581,12 @@ export async function runFixBugsLoop(
         (b) =>
           (b.status === "pending" || b.status === "in-progress") &&
           (b.attempts ?? 0) < b.maxAttempts &&
-          b.clusterParent === null,
+          // bug-156 — bugs filed before feat-071 (cluster-bugs-pre-dispatch)
+          // landed don't carry a clusterParent field at all. Treating
+          // `=== null` strict-equality excluded those bugs from every
+          // dispatch — 40-pending → 0-dispatchable on gotribe-tribe-membership
+          // 2026-05-27. Cluster-parent absence === not a cluster member.
+          (b.clusterParent ?? null) === null,
       )
       .filter((b) =>
         ctx.roundConfig
