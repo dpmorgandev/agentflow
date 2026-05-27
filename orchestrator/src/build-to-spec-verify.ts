@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
   BuildToSpecVerifyOutput,
@@ -500,21 +500,17 @@ export async function runBuildToSpecVerify(
     // patches the synthesizer can't yet emit). The latter ARE runnable + must
     // join the runner's queue alongside generatedFiles, otherwise tier-2 silently
     // reports flows.passed:[] flows.failed:[] for a fully-functional spec set.
-    const skippedFromMarker = (parsed.skippedFiles ?? []).filter((p: string) =>
-      /FACTORY-SKIP-REGEN/.test(
-        (() => {
-          try {
-            return require("node:fs")
-              .readFileSync(resolve(projectDir, p), "utf8")
-              .split("\n")
-              .slice(0, 5)
-              .join("\n");
-          } catch {
-            return "";
-          }
-        })(),
-      ),
-    );
+    const skippedFromMarker = (parsed.skippedFiles ?? []).filter((p: string) => {
+      try {
+        const head = readFileSync(resolve(projectDir, p), "utf8")
+          .split("\n")
+          .slice(0, 5)
+          .join("\n");
+        return /FACTORY-SKIP-REGEN/.test(head);
+      } catch {
+        return false;
+      }
+    });
     generatedFiles = [...(parsed.generatedFiles ?? []), ...skippedFromMarker];
     synthOk = parsed.ok === true;
     if (!synthOk && parsed.reason) {
