@@ -910,6 +910,29 @@ for (let i = 0; i < manifest.flows.length; i++) {
     : specForFlow(flow, i);
   const fileName = `flow-${i + 1}.spec.ts`;
   const fullPath = path.join(outDir, fileName);
+  // bug-156 — respect a HAND-PATCHED marker on existing spec files so that
+  // operator-applied fixes for synthesizer-blindspots (persona swap, captured
+  // app-id from POST response, IDOR-rewrite to direct API call, etc.) survive
+  // re-runs of /build-to-spec-verify. The synthesizer is deterministic +
+  // emits useful first-draft specs but cannot yet capture every flow-level
+  // workaround a real e2e suite needs; the marker is the escape valve until
+  // the synthesizer learns those patterns.
+  // Format: a `// FACTORY-SKIP-REGEN` comment anywhere in the first 5 lines.
+  if (fs.existsSync(fullPath)) {
+    const head = fs
+      .readFileSync(fullPath, "utf8")
+      .split("\n")
+      .slice(0, 5)
+      .join("\n");
+    if (/FACTORY-SKIP-REGEN/.test(head)) {
+      const rel = path.relative(projectDir, fullPath).replace(/\\/g, "/");
+      skipped.push(rel);
+      console.error(
+        `[synth] preserved (FACTORY-SKIP-REGEN marker present): ${rel}`,
+      );
+      continue;
+    }
+  }
   fs.writeFileSync(fullPath, content);
   const rel = path.relative(projectDir, fullPath).replace(/\\/g, "/");
   if (didSkip) skipped.push(rel);

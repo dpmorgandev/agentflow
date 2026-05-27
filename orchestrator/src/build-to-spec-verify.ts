@@ -494,7 +494,28 @@ export async function runBuildToSpecVerify(
   let synthOk = false;
   try {
     const parsed = JSON.parse(synthResult.stdout);
-    generatedFiles = parsed.generatedFiles ?? [];
+    // bug-156 — `skippedFiles` covers two distinct cases: (1) flows with empty
+    // interactions[] (the historical skip-reason; nothing to run) and (2) flows
+    // whose existing spec file carries a `FACTORY-SKIP-REGEN` marker (hand-
+    // patches the synthesizer can't yet emit). The latter ARE runnable + must
+    // join the runner's queue alongside generatedFiles, otherwise tier-2 silently
+    // reports flows.passed:[] flows.failed:[] for a fully-functional spec set.
+    const skippedFromMarker = (parsed.skippedFiles ?? []).filter((p: string) =>
+      /FACTORY-SKIP-REGEN/.test(
+        (() => {
+          try {
+            return require("node:fs")
+              .readFileSync(resolve(projectDir, p), "utf8")
+              .split("\n")
+              .slice(0, 5)
+              .join("\n");
+          } catch {
+            return "";
+          }
+        })(),
+      ),
+    );
+    generatedFiles = [...(parsed.generatedFiles ?? []), ...skippedFromMarker];
     synthOk = parsed.ok === true;
     if (!synthOk && parsed.reason) {
       warnings.push(`synth: ${parsed.reason}`);
