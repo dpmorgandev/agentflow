@@ -2532,6 +2532,19 @@ export async function runFixBugsLoop(
       baseBranch: ctx.baseBranchName ?? "master",
     });
     if (!open.ok) {
+      // bug-156 — surface the worktree-open failure so operators can
+      // distinguish "loop ran no dispatches" from "loop never started"
+      // when nothing actually got dispatched + every bug ended up in
+      // bugsFailed. Empirical: gotribe-tribe-membership 2026-05-27 had
+      // a dirty divergent fixup worktree; the inner loop returned
+      // all-bugs-failed silently + the rounds-orchestrator misread it
+      // as "no progress" + tried another outer iteration in vain.
+      // eslint-disable-next-line no-console
+      console.error(
+        `[fix-bugs-loop] CRITICAL: openFixupWorktree failed — ${open.reason}. ` +
+          `Cleaning up the worktree directory + branch may unblock; refer to ` +
+          `bug-128's stale-worktree recovery playbook. Returning all-bugs-failed.`,
+      );
       return {
         status: "all-bugs-failed",
         iterationsRun: 0,
