@@ -1054,6 +1054,47 @@ export async function runFlowsManifestPass(
     const flowId = flow.id ?? "unnamed-flow";
     const flowName = flow.name ?? flowId;
 
+    // bug-156 Pass B auth gap — Strategy-C projects with cookie-session
+    // auth (e.g. /tribes/:slug detail pages that hide role-gated CTAs
+    // behind sign-in) need the walkthrough to authenticate before driving
+    // interactions. Without this, every role-gated locator times out at
+    // 5s and the walkthrough emits a wall of `locator.click: Timeout`
+    // false-positives instead of the behavioral findings it's there to
+    // surface. We pull the persona email from flow.primaryPersona and
+    // attempt a best-effort sign-in via the project's /auth/signin
+    // endpoint. The convention `password: "password"` matches the
+    // bcrypt-of-password fixture hash that the synth-spec injection
+    // (project-side bug-156 fix) seeds. Sign-in is best-effort: failure
+    // (e.g. project has no /auth/signin, or persona doesn't match a
+    // fixture) emits a single warning + the flow continues unauth'd —
+    // exactly the prior behavior for projects that don't need it.
+    if (flow.primaryPersona) {
+      const apiBase =
+        process.env.NEXT_PUBLIC_API_BASE_URL ||
+        process.env.NEXT_PUBLIC_API_BASE ||
+        process.env.API_BASE_URL ||
+        "http://localhost:3001";
+      try {
+        const signinRes = await page.request.post(`${apiBase}/auth/signin`, {
+          data: {
+            email: `${flow.primaryPersona}@example.com`,
+            password: "password",
+          },
+          failOnStatusCode: false,
+        });
+        if (!signinRes.ok()) {
+          const body = await signinRes.text();
+          warnings.push(
+            `walkthrough: flow ${flowId} pre-flow signin (persona=${flow.primaryPersona}) failed (${signinRes.status()}): ${body.slice(0, 120)}`,
+          );
+        }
+      } catch (err) {
+        warnings.push(
+          `walkthrough: flow ${flowId} pre-flow signin (persona=${flow.primaryPersona}) threw: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
     for (let i = 0; i < interactions.length; i++) {
       const step = interactions[i];
       const stepNum = nextStep();
